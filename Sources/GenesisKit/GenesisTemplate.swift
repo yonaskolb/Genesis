@@ -25,20 +25,38 @@ public struct GenesisTemplate: Equatable {
 public struct TemplateSection: Equatable, Decodable {
     public var options: [Option]
     public var files: [File]
+    public var verify: String?
+    public var preGen: String?
+    public var postGen: String?
 
-    public init(files: [File] = [], options: [Option] = []) {
+    public init(
+        files: [File] = [],
+        options: [Option] = [],
+        verify: String? = nil,
+        preGen: String? = nil,
+        postGen: String? = nil
+    ) {
         self.files = files
         self.options = options
+        self.verify = verify
+        self.preGen = preGen
+        self.postGen = postGen
     }
 
-    enum CodingKeys: CodingKey {
+    enum CodingKeys: String, CodingKey {
         case options
         case files
+        case verify
+        case preGen = "pre_gen"
+        case postGen = "post_gen"
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         options = try container.decodeIfPresent([Option].self, forKey: .options) ?? []
         files = try container.decodeIfPresent([File].self, forKey: .files) ?? []
+        verify = try container.decodeIfPresent(String.self, forKey: .verify)
+        preGen = try container.decodeIfPresent(String.self, forKey: .preGen)
+        postGen = try container.decodeIfPresent(String.self, forKey: .postGen)
     }
 }
