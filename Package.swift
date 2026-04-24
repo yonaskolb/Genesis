@@ -20,7 +20,7 @@ let package = Package(
         .target(name: "Genesis", dependencies: ["GenesisCLI"]),
         .target(name: "GenesisCLI", dependencies: ["GenesisKit", "SwiftCLI"]),
         .target(name: "GenesisKit", dependencies: ["SwiftCLI", "StencilSwiftKit", "Yams", "PathKit", "Rainbow"]),
-        .testTarget(name: "GenesisCLITests", dependencies: ["GenesisCLI"]),
+        .testTarget(name: "GenesisCLITests", dependencies: ["GenesisCLI", "GenesisKit", "PathKit"]),
         .testTarget(name: "GenesisKitTests", dependencies: ["GenesisKit"]),
     ]
 )

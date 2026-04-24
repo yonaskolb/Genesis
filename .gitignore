@@ -6,3 +6,5 @@
 .vscode/
 .context/
 .claude/worktrees
+# Test-produced manifests under the committed generated/ golden-file tree.
+Tests/Fixtures/generated/.genesis/

@@ -1,4 +1,7 @@
+import Foundation
 @testable import GenesisCLI
+@testable import GenesisKit
+import PathKit
 import SwiftCLI
 import XCTest
 
@@ -54,5 +57,47 @@ public class CLITests: XCTestCase {
         XCTAssertThrowsError(try CommandLineOptionsParser.parse("actions: tap, actions: refresh")) { error in
             XCTAssertEqual(error as? CommandLineOptionsParserError, .duplicateKey("actions"))
         }
+    }
+
+    func testEnvVarsNotMatchingDeclaredOptionsDoNotLeakToManifest() throws {
+        let workDir = Path.temporary + "genesis-env-filter-test-\(UUID().uuidString)"
+        try workDir.mkpath()
+        defer { try? workDir.delete() }
+
+        let templatePath = workDir + "template.yml"
+        try templatePath.write("""
+        name: EnvFilterTest
+        options:
+          - name: GENESIS_TEST_DECLARED
+            type: string
+        files:
+          - path: out.txt
+            contents: "{{ GENESIS_TEST_DECLARED }}"
+        """)
+        let destination = workDir + "out"
+
+        setenv("GENESIS_TEST_DECLARED", "declared-value", 1)
+        setenv("GENESIS_TEST_SECRET_DO_NOT_LEAK", "super-secret-token", 1)
+        defer {
+            unsetenv("GENESIS_TEST_DECLARED")
+            unsetenv("GENESIS_TEST_SECRET_DO_NOT_LEAK")
+        }
+
+        let cli = GenesisCLI()
+        let exit = cli.run(arguments: [
+            "generate", templatePath.string,
+            "--destination", destination.string,
+            "-n",
+        ])
+        XCTAssertEqual(exit, 0)
+
+        let manifestPath = destination + ".genesis/manifests/EnvFilterTest.json"
+        let manifest = try Manifest.read(from: manifestPath)
+        XCTAssertNotNil(manifest)
+        XCTAssertEqual(manifest?.options["GENESIS_TEST_DECLARED"] as? String, "declared-value")
+        XCTAssertNil(manifest?.options["GENESIS_TEST_SECRET_DO_NOT_LEAK"])
+        // Sanity check: typical shell env vars that shouldn't leak.
+        XCTAssertNil(manifest?.options["PATH"])
+        XCTAssertNil(manifest?.options["HOME"])
     }
 }

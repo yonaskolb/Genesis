@@ -27,10 +27,39 @@ public class TemplateTests: XCTestCase {
             Option(name: "names", type: .array),
         ]
         let expectedTemplate = GenesisTemplate(
+            name: "FixtureTemplate",
             path: templateFixture,
-            section: TemplateSection(files: expectedFiles, options: expectedOptions)
+            section: TemplateSection(name: "FixtureTemplate", files: expectedFiles, options: expectedOptions)
         )
 
         XCTAssertEqual(expectedTemplate, parsedTemplate)
+    }
+
+    func testTemplateNameFallsBackToParentDir() throws {
+        let yaml = """
+        options:
+          - name: foo
+        """
+        let template = try GenesisTemplate(path: "/tmp/MyTemplate/template.yml", string: yaml)
+        XCTAssertEqual(template.name, "MyTemplate")
+    }
+
+    func testTemplateNameFallsBackToMainWhenNoParentDir() throws {
+        let yaml = """
+        options:
+          - name: foo
+        """
+        let template = try GenesisTemplate(path: "template.yml", string: yaml)
+        XCTAssertEqual(template.name, "main")
+    }
+
+    func testExplicitNameWinsOverFallback() throws {
+        let yaml = """
+        name: Explicit
+        options:
+          - name: foo
+        """
+        let template = try GenesisTemplate(path: "/tmp/ParentDir/template.yml", string: yaml)
+        XCTAssertEqual(template.name, "Explicit")
     }
 }

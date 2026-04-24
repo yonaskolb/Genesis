@@ -24,7 +24,7 @@ public class GeneratorTests: XCTestCase {
                 return inputs[inputIndex]
             }
         }
-        let template = GenesisTemplate(path: "", section: TemplateSection(files: files, options: options))
+        let template = GenesisTemplate(name: "test", path: "", section: TemplateSection(files: files, options: options))
         let generator = try TemplateGenerator(template: template)
         let generationResult = try generator.generate(context: context, interactive: inputs != nil)
         if let expectedFiles = expectedFiles {
@@ -102,7 +102,7 @@ public class GeneratorTests: XCTestCase {
     func testFailsOnMissingRequiredOption() throws {
         let options = [Option(name: "name", required: true)]
 
-        let template = GenesisTemplate(path: "", section: TemplateSection(files: [], options: options))
+        let template = GenesisTemplate(name: "test", path: "", section: TemplateSection(files: [], options: options))
         let generator = try TemplateGenerator(template: template)
         XCTAssertThrowsError(try generator.generate(context: [:], interactive: false))
     }
@@ -110,7 +110,7 @@ public class GeneratorTests: XCTestCase {
     func testFailsOnMissingFiles() throws {
         let files = [File(type: .template("invalid"), path: "file")]
 
-        let template = GenesisTemplate(path: "", section: TemplateSection(files: files, options: []))
+        let template = GenesisTemplate(name: "test", path: "", section: TemplateSection(files: files, options: []))
         let generator = try TemplateGenerator(template: template)
         XCTAssertThrowsError(try generator.generate(context: [:], interactive: false))
     }

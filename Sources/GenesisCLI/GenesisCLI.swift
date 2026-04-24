@@ -3,14 +3,14 @@ import SwiftCLI
 
 public class GenesisCLI {
 
-    public let version = "0.8.0"
+    public static let version = "0.8.0"
     let cli: CLI
     let stream: Streams
 
     public init(stream: Streams = .default) {
         self.stream = stream
         let generateCommand = GenerateCommand(stream: stream)
-        cli = CLI(name: "genesis", version: version, description: "genesis templater", commands: [
+        cli = CLI(name: "genesis", version: GenesisCLI.version, description: "genesis templater", commands: [
             generateCommand,
         ])
 //        cli.router = SingleCommandRouter(command: generateCommand)

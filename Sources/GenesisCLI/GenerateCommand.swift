@@ -33,10 +33,16 @@ class GenerateCommand: Command {
         let templatePath = Path(self.templatePath.value).absolute()
         let destinationPath = self.destinationPath.value.flatMap { Path($0) }?.absolute() ?? Path()
 
+        let template = try GenesisTemplate(path: templatePath)
+        let declaredOptionNames = Set(template.section.options.map { $0.name })
+
         var context: GenesisKit.Context = [:]
 
-        // extract options from env
-        context = ProcessInfo.processInfo.environment
+        // extract options from env — only those matching a declared option,
+        // to avoid leaking the full shell environment into the manifest.
+        for (key, value) in ProcessInfo.processInfo.environment where declaredOptionNames.contains(key) {
+            context[key] = value
+        }
 
         // extract options from option path
         if let optionPath = optionPath.value {
@@ -63,7 +69,6 @@ class GenerateCommand: Command {
             }
         }
 
-        let template = try GenesisTemplate(path: templatePath)
         let generator = try TemplateGenerator(template: template)
         let result: GenerationResult
         do {
@@ -83,11 +88,18 @@ class GenerateCommand: Command {
             try runHook(label: "pre-gen", command: preGen, in: destinationPath)
         }
 
-        try result.writeFiles(path: destinationPath)
+        let writeResult = try result.writeFiles(
+            path: destinationPath,
+            genesisVersion: GenesisCLI.version,
+            interactive: !nonInteractive.value
+        )
 
-        let filePaths = result.files.map { "  \($0.path.string)" }.joined(separator: "\n")
-
-        stream.out <<< "Generated files:\n\(filePaths)"
+        stream.out <<< writeResult.description
+        let changes = writeResult.changedDescription()
+        if !changes.isEmpty {
+            stream.out <<< ""
+            stream.out <<< changes
+        }
 
         if let postGen = template.section.postGen, !postGen.isEmpty {
             try runHook(label: "post-gen", command: postGen, in: destinationPath)
@@ -103,6 +115,13 @@ class GenerateCommand: Command {
         }
     }
 
+    /// Runs a template-declared hook (`pre_gen` / `post_gen` / `verify`).
+    ///
+    /// The command is executed via `/bin/bash -c` in the destination directory
+    /// with the user's full shell privileges. Hook strings come from the
+    /// template manifest, not user input — so anyone running `genesis generate`
+    /// against a template is trusting that template's author. Don't run a
+    /// template from an untrusted source without reading its hooks.
     private func runHook(label: String, command: String, in directory: Path) throws {
         stream.out <<< "\nRunning \(label): \(command)"
         let process = Process()

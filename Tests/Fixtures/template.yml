@@ -1,3 +1,4 @@
+name: FixtureTemplate
 options:
   - name: project
     description: The name of the project

@@ -28,7 +28,12 @@ public class TemplateGenerator {
         answers = []
         var context: Context = context
         let generatedFiles = try generateSection(template.section, templateDirectory: template.path.parent(), context: &context)
-        return GenerationResult(files: generatedFiles, context: context, answers: answers)
+        return GenerationResult(
+            templateName: template.name,
+            files: generatedFiles,
+            context: context,
+            answers: answers
+        )
     }
 
     fileprivate func getOptionValue(_ option: Option, context: inout Context) throws {
@@ -185,30 +190,250 @@ public enum GeneratorError: Error {
     case templateSyntax(TemplateSyntaxError)
     case missingTemplate(TemplateDoesNotExist)
     case missingOption(Option)
+    case pathOutsideRoot(path: Path, root: Path)
 }
 
 public struct GenerationResult {
+    public let templateName: String
     public let files: [GeneratedFile]
     public let context: Context
     public let answers: [Answer]
 
-    public func writeFiles(path: Path) throws {
+    public init(
+        templateName: String,
+        files: [GeneratedFile],
+        context: Context,
+        answers: [Answer]
+    ) {
+        self.templateName = templateName
+        self.files = files
+        self.context = context
+        self.answers = answers
+    }
+
+    @discardableResult
+    public func writeFiles(
+        path: Path,
+        genesisVersion: String = "unknown",
+        interactive: Bool = false
+    ) throws -> WriteResult {
+        let previousManifest = try Manifest.read(from: Manifest.path(in: path, templateName: templateName))
+        var fileResults: [FileResult] = []
+        var entries: [Manifest.FileEntry] = []
 
         for file in files {
             let filePath = path + file.path
             switch file.contents {
                 case .file(let contents):
+                    let newHash = Hasher.sha256(contents)
+                    let state = try computeFileState(at: filePath, newHash: newHash)
                     try filePath.parent().mkpath()
                     try filePath.write(contents)
-                case .copy(let copyPath):
-                    if filePath.exists {
-                        try filePath.delete()
-                    }
-                    try filePath.parent().mkpath()
-                    try copyPath.copy(filePath)
+                    fileResults.append(FileResult(path: file.path, state: state))
+                    entries.append(Manifest.FileEntry(path: file.path.string, hash: newHash))
+
                 case .directory:
+                    let state: FileResult.State = filePath.exists ? .unchanged : .created
                     try filePath.mkpath()
+                    fileResults.append(FileResult(path: file.path, state: state))
+
+                case .copy(let sourcePath):
+                    try writeCopy(
+                        source: sourcePath,
+                        destination: filePath,
+                        manifestPath: file.path,
+                        root: path,
+                        fileResults: &fileResults,
+                        entries: &entries
+                    )
             }
+        }
+
+        if let previous = previousManifest {
+            let newPaths = Set(entries.map { $0.path })
+            let orphans = previous.files.filter { !newPaths.contains($0.path) }
+            for orphan in orphans {
+                let orphanPath = path + Path(orphan.path)
+                guard orphanPath.exists else { continue }
+                let currentHash = (try? Hasher.sha256(file: orphanPath)) ?? ""
+                let shouldDelete: Bool
+                if currentHash == orphan.hash {
+                    shouldDelete = true
+                } else if interactive {
+                    shouldDelete = Input.readBool(prompt: "\(orphanPath) has been modified since last generation. Delete?")
+                } else {
+                    shouldDelete = false
+                }
+
+                if shouldDelete {
+                    try orphanPath.delete()
+                    pruneEmptyParents(of: orphanPath, stopAt: path)
+                    fileResults.append(FileResult(path: Path(orphan.path), state: .removed))
+                } else {
+                    fileResults.append(FileResult(path: Path(orphan.path), state: .keptOrphan))
+                }
+            }
+        }
+
+        // Manifest write happens AFTER the orphan loop on purpose: the loop's
+        // pruneEmptyParents can delete the `.genesis/` directory if a pruned
+        // orphan leaves it empty, and this write recreates it. If you ever
+        // reorder these two blocks, pruneEmptyParents' explicit `.genesis/`
+        // skip is what keeps the manifest dir safe — don't remove that either.
+        let manifest = Manifest(genesisVersion: genesisVersion, options: context, files: entries)
+        try manifest.write(to: Manifest.path(in: path, templateName: templateName))
+
+        return WriteResult(files: fileResults)
+    }
+
+    private func computeFileState(at path: Path, newHash: String) throws -> FileResult.State {
+        guard path.exists else { return .created }
+        let existingHash: String
+        do {
+            existingHash = try Hasher.sha256(file: path)
+        } catch {
+            // Couldn't read the existing file to compare — treat as modified
+            // so the write still goes through, but surface why so permission
+            // or I/O issues don't silently look like churn.
+            FileHandle.standardError.write(Data("warning: could not hash \(path) for diff: \(error)\n".utf8))
+            return .modified
+        }
+        return existingHash == newHash ? .unchanged : .modified
+    }
+
+    private func writeCopy(
+        source: Path,
+        destination: Path,
+        manifestPath: Path,
+        root: Path,
+        fileResults: inout [FileResult],
+        entries: inout [Manifest.FileEntry]
+    ) throws {
+        if source.isFile {
+            let newHash = try Hasher.sha256(file: source)
+            let state = try computeFileState(at: destination, newHash: newHash)
+            try destination.parent().mkpath()
+            // Copy to a sibling temp path then move onto destination so a
+            // failed copy doesn't leave the destination deleted-but-not-replaced.
+            let tempPath = try makeTempPath(next: destination)
+            try source.copy(tempPath)
+            if destination.exists {
+                try destination.delete()
+            }
+            try tempPath.move(destination)
+            fileResults.append(FileResult(path: manifestPath, state: state))
+            entries.append(Manifest.FileEntry(path: manifestPath.string, hash: newHash))
+            return
+        }
+
+        // Directory copy is currently wholesale replacement: copy the source
+        // tree to a staging path, delete the existing destination, then swap
+        // the staging tree in. The FileResult states we produce below are
+        // accurate (created / unchanged / modified per child), but user edits
+        // to files inside a copied directory are silently clobbered on regen —
+        // unlike top-level `.file` outputs which get keptOrphan protection via
+        // the manifest hash check.
+        //
+        // Note: when the fine-grained per-file upgrade below lands, the file
+        // branch of writeCopy could switch from delete-then-move to
+        // `FileManager.replaceItemAt` to eliminate the sub-millisecond window
+        // where the destination doesn't exist. Not worth doing for directories
+        // (replaceItemAt isn't reliable for tree replacement), and not worth
+        // doing in two places — so it's deferred to land alongside this TODO.
+        //
+        // TODO: fine-grained copy-dir regeneration with orphan protection.
+        // The manifest already tracks per-file hashes for copied-dir contents
+        // (we expand each child into its own FileEntry below), so the data we
+        // need is in place. Remaining work:
+        //   1. Stop wholesale delete+copy. Instead walk the source, per-file:
+        //      a. hash source file (= new hash)
+        //      b. if dest file exists, hash it (= current disk hash)
+        //      c. three-way check against the previous manifest entry:
+        //         - current disk == manifest → template owns it, safe to overwrite
+        //           (emit .unchanged or .modified based on new vs current)
+        //         - current disk != manifest → user edit, prompt in interactive
+        //           mode, keep otherwise (emit .keptOrphan and don't copy)
+        //         - no manifest entry for this path → user-added file, preserve
+        //   2. After source traversal, handle orphans: files in the previous
+        //      manifest under this copy target that are no longer in the source.
+        //      Same prompt-or-keep logic as top-level orphans.
+        //   3. Files on disk that are neither in source nor in manifest = user
+        //      additions inside the managed dir — leave alone, don't report.
+        //   4. New tests: user-edited file inside copy dir (keptOrphan), user-added
+        //      file (preserved + invisible to WriteResult), source-removed file
+        //      (orphan flow), source-modified file (.modified).
+        // Rough estimate: ~100-150 LOC here + supporting logic, 3-4 new tests.
+        // See .genesis/manifests/ entries under copied paths for the existing
+        // per-file hash coverage this would build on.
+        var existingHashes: [String: String] = [:]
+        if destination.exists, destination.isDirectory {
+            for child in try destination.recursiveChildren() where child.isFile {
+                let rel = try relativePath(of: child, to: destination)
+                existingHashes[rel] = (try? Hasher.sha256(file: child)) ?? ""
+            }
+        }
+        try destination.parent().mkpath()
+        // Copy source tree to a sibling temp path, then swap onto destination.
+        // If the copy fails partway, the destination tree stays intact.
+        let tempPath = try makeTempPath(next: destination)
+        try source.copy(tempPath)
+        if destination.exists {
+            try destination.delete()
+        }
+        try tempPath.move(destination)
+
+        for child in try destination.recursiveChildren() where child.isFile {
+            let relativeToRoot = try relativePath(of: child, to: root)
+            let relativeToCopyDest = try relativePath(of: child, to: destination)
+            let newHash = try Hasher.sha256(file: child)
+            let state: FileResult.State
+            if let oldHash = existingHashes[relativeToCopyDest] {
+                state = oldHash == newHash ? .unchanged : .modified
+            } else {
+                state = .created
+            }
+            fileResults.append(FileResult(path: Path(relativeToRoot), state: state))
+            entries.append(Manifest.FileEntry(path: relativeToRoot, hash: newHash))
+        }
+    }
+
+    /// Produces a sibling path usable as a staging location for atomic copies.
+    /// Deletes any stale temp left over from a previous interrupted run.
+    private func makeTempPath(next destination: Path) throws -> Path {
+        let temp = destination.parent() + ".\(destination.lastComponent).genesis-tmp"
+        if temp.exists {
+            try temp.delete()
+        }
+        return temp
+    }
+
+    private func relativePath(of path: Path, to root: Path) throws -> String {
+        let absolute = path.absolute().string
+        let rootPrefix = root.absolute().string.hasSuffix("/")
+            ? root.absolute().string
+            : root.absolute().string + "/"
+        if absolute.hasPrefix(rootPrefix) {
+            return String(absolute.dropFirst(rootPrefix.count))
+        }
+        throw GeneratorError.pathOutsideRoot(path: path, root: root)
+    }
+
+    private func pruneEmptyParents(of file: Path, stopAt root: Path) {
+        let rootString = root.absolute().string
+        let rootPrefix = rootString.hasSuffix("/") ? rootString : rootString + "/"
+        let genesisPrefix = rootPrefix + ".genesis"
+        var dir = file.parent()
+        while dir.absolute().string.hasPrefix(rootPrefix) {
+            // Never prune anything under .genesis/ — the manifest lives there
+            // and the directory is recreated on every write, but be explicit
+            // so this doesn't rely solely on call ordering in writeFiles.
+            let dirString = dir.absolute().string
+            if dirString == genesisPrefix || dirString.hasPrefix(genesisPrefix + "/") {
+                return
+            }
+            guard dir.exists, (try? dir.children().isEmpty) == true else { return }
+            try? dir.delete()
+            dir = dir.parent()
         }
     }
 }

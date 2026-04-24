@@ -2,10 +2,12 @@ import PathKit
 import Yams
 
 public struct GenesisTemplate: Equatable {
+    public var name: String
     public var section: TemplateSection
     public var path: Path
 
-    public init(path: Path, section: TemplateSection) {
+    public init(name: String, path: Path, section: TemplateSection) {
+        self.name = name
         self.path = path
         self.section = section
     }
@@ -18,11 +20,32 @@ public struct GenesisTemplate: Equatable {
     public init(path: Path, string: String) throws {
         let decoder = YAMLDecoder()
         let section: TemplateSection = try decoder.decode(from: string)
-        self.init(path: path, section: section)
+        let name = section.name?.nonEmpty ?? GenesisTemplate.defaultName(for: path)
+        self.init(name: name, path: path, section: section)
+    }
+
+    /// Derives a stable name for a template when no explicit `name:` is set in
+    /// its manifest. Uses the template file's parent directory name, which
+    /// conventionally matches the template's identity (e.g. `SwiftApp/template.yml`
+    /// → `"SwiftApp"`). Falls back to `"main"` when no usable parent component exists.
+    static func defaultName(for path: Path) -> String {
+        guard !path.string.isEmpty else { return "main" }
+        let parentName = path.parent().lastComponent
+        if parentName.isEmpty || parentName == "." || parentName == "/" {
+            return "main"
+        }
+        return parentName
+    }
+}
+
+private extension String {
+    var nonEmpty: String? {
+        return isEmpty ? nil : self
     }
 }
 
 public struct TemplateSection: Equatable, Decodable {
+    public var name: String?
     public var options: [Option]
     public var files: [File]
     public var verify: String?
@@ -30,12 +53,14 @@ public struct TemplateSection: Equatable, Decodable {
     public var postGen: String?
 
     public init(
+        name: String? = nil,
         files: [File] = [],
         options: [Option] = [],
         verify: String? = nil,
         preGen: String? = nil,
         postGen: String? = nil
     ) {
+        self.name = name
         self.files = files
         self.options = options
         self.verify = verify
@@ -44,6 +69,7 @@ public struct TemplateSection: Equatable, Decodable {
     }
 
     enum CodingKeys: String, CodingKey {
+        case name
         case options
         case files
         case verify
@@ -53,6 +79,7 @@ public struct TemplateSection: Equatable, Decodable {
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        name = try container.decodeIfPresent(String.self, forKey: .name)
         options = try container.decodeIfPresent([Option].self, forKey: .options) ?? []
         files = try container.decodeIfPresent([File].self, forKey: .files) ?? []
         verify = try container.decodeIfPresent(String.self, forKey: .verify)
