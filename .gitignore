@@ -5,3 +5,4 @@
 .swiftpm/*
 .vscode/
 .context/
+.claude/worktrees
