@@ -965,6 +965,74 @@ public class WritingTests: XCTestCase {
         XCTAssertEqual(result.keptOrphans.count, 1)
     }
 
+    /// A user edit to a file the template didn't change is not a conflict:
+    /// there's nothing new to bring in, so the edit is kept silently even in
+    /// `.error` mode, and the manifest keeps the original output as the base.
+    func testUserEditWithUnchangedTemplateIsNotConflict() throws {
+        let destination = fixturePath + "user-edit-unchanged-template"
+        if destination.exists { try destination.delete() }
+        defer { try? destination.delete() }
+
+        func generate(_ contents: String, onConflict: ConflictResolution) throws -> WriteResult {
+            try TemplateGenerator(
+                template: GenesisTemplate(
+                    name: "UserEditUnchanged",
+                    path: "",
+                    section: TemplateSection(files: [File(type: .contents(contents), path: "data.txt")])
+                )
+            )
+            .generate(context: [:], interactive: false)
+            .writeFiles(path: destination, genesisVersion: "test", onConflict: onConflict)
+        }
+
+        try generate("v1", onConflict: .error)
+        try (destination + "data.txt").write("USER EDIT")
+
+        // Same template output: no conflict, user's edit untouched.
+        let result = try generate("v1", onConflict: .error)
+        XCTAssertEqual(try (destination + "data.txt").read(), "USER EDIT")
+        XCTAssertEqual(result.files.first?.state, .unchanged)
+
+        // The base is still "v1", so a later template change is detected as a
+        // userEdit conflict rather than a first-gen collision.
+        do {
+            try generate("v2", onConflict: .error)
+            XCTFail("expected ConflictsError")
+        } catch let error as ConflictsError {
+            XCTAssertEqual(error.conflicts.map(\.reason), [.userEdit])
+        }
+    }
+
+    /// Same as above for a `copy:` file.
+    func testCopyFileUserEditWithUnchangedSourceIsNotConflict() throws {
+        let destination = fixturePath + "copy-edit-unchanged-source"
+        let sourceFile = fixturePath + "copy-edit-unchanged-source.txt"
+        if destination.exists { try destination.delete() }
+        if sourceFile.exists { try sourceFile.delete() }
+        defer {
+            try? destination.delete()
+            try? sourceFile.delete()
+        }
+        try sourceFile.write("v1")
+
+        let template = GenesisTemplate(
+            name: "CopyEditUnchanged",
+            path: "",
+            section: TemplateSection(files: [File(type: .copy(sourceFile.absolute().string), path: "data.txt")])
+        )
+        try TemplateGenerator(template: template)
+            .generate(context: [:], interactive: false)
+            .writeFiles(path: destination, genesisVersion: "test", onConflict: .error)
+
+        try (destination + "data.txt").write("USER EDIT")
+
+        let result = try TemplateGenerator(template: template)
+            .generate(context: [:], interactive: false)
+            .writeFiles(path: destination, genesisVersion: "test", onConflict: .error)
+        XCTAssertEqual(try (destination + "data.txt").read(), "USER EDIT")
+        XCTAssertEqual(result.files.first?.state, .unchanged)
+    }
+
     /// Empty directories in the source tree should be reproduced in the
     /// destination — recursiveChildren returns them, and we explicitly
     /// mkpath in the copy loop.

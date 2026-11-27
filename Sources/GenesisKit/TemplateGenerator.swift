@@ -411,6 +411,20 @@ public struct GenerationResult {
             return
         }
 
+        if previousHash == newHash {
+            // Only the user changed this file — the template output is the
+            // same as last time, so there's nothing to bring in. Keep the
+            // user's edits and carry the previous hash forward as the base.
+            plan.append(.init(
+                absPath: absPath,
+                relPath: relPath,
+                op: .noop,
+                resultState: .unchanged,
+                manifestHash: newHash
+            ))
+            return
+        }
+
         // User has diverged from the previous template output (or there's no
         // previous output and they had something here already). Conflict.
         let reason: Conflict.Reason = previousHash != nil ? .userEdit : .collision
@@ -539,6 +553,20 @@ public struct GenerationResult {
                 relPath: relPath,
                 op: .copyFile(from: source),
                 resultState: .modified,
+                manifestHash: newHash
+            ))
+            return
+        }
+
+        if previousHash == newHash {
+            // Only the user changed this file — the template output is the
+            // same as last time, so there's nothing to bring in. Keep the
+            // user's edits and carry the previous hash forward as the base.
+            plan.append(.init(
+                absPath: destination,
+                relPath: relPath,
+                op: .noop,
+                resultState: .unchanged,
                 manifestHash: newHash
             ))
             return
