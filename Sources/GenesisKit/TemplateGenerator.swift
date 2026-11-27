@@ -30,6 +30,7 @@ public class TemplateGenerator {
         let generatedFiles = try generateSection(template.section, templateDirectory: template.path.parent(), context: &context)
         return GenerationResult(
             templateName: template.name,
+            templatePath: template.path,
             files: generatedFiles,
             context: context,
             answers: answers
@@ -140,10 +141,12 @@ public class TemplateGenerator {
             }
             let replacedPath = try replaceString(file.path, context: context)
             let contents: GeneratedFile.Contents
+            var source: String?
             switch file.type {
                 case let .template(path):
                     let string = try environment.renderTemplate(name: path, context: context)
                     contents = GeneratedFile.Contents.file(string)
+                    source = path
                 case let .contents(string):
                     let string = try replaceString(string, context: context)
                     contents = .file(string)
@@ -151,8 +154,9 @@ public class TemplateGenerator {
                     contents = .directory
                 case .copy(let path):
                     contents = .copy(templateDirectory + path)
+                    source = path
             }
-            let generatedFile = GeneratedFile(path: Path(replacedPath), contents: contents)
+            let generatedFile = GeneratedFile(path: Path(replacedPath), contents: contents, source: source)
             generatedFiles.append(generatedFile)
         }
 
@@ -195,42 +199,55 @@ public enum GeneratorError: Error {
 
 public struct GenerationResult {
     public let templateName: String
+    /// Path of the template manifest that produced this result. Recorded in
+    /// the conflict report so a resolver can read the source templates.
+    public let templatePath: Path?
     public let files: [GeneratedFile]
     public let context: Context
     public let answers: [Answer]
 
     public init(
         templateName: String,
+        templatePath: Path? = nil,
         files: [GeneratedFile],
         context: Context,
         answers: [Answer]
     ) {
         self.templateName = templateName
+        self.templatePath = templatePath
         self.files = files
         self.context = context
         self.answers = answers
     }
 
-    /// Writes the generated files to disk and updates the manifest.
+    /// Writes the generated files to disk and updates the manifest, the
+    /// object store and the conflict report.
     ///
-    /// Internally this runs in three phases — plan (read-only scan), resolve
-    /// (apply `onConflict` policy to any divergences), apply (perform writes
-    /// and deletes). The split exists so `.error` mode can throw before any
-    /// disk mutation, and so `.prompt` can ask all questions up front rather
-    /// than mid-write. There's no public `plan()` method yet — kept private
-    /// until we have a use case (e.g. dry-run) that needs it.
+    /// Internally this runs in three phases — plan (read-only scan, including
+    /// 3-way merges against the object store), resolve (apply `onConflict`
+    /// policy to any remaining divergences), apply (perform writes and
+    /// deletes). The split exists so `.error` mode can throw before any disk
+    /// mutation, and so `.prompt` can ask all questions up front rather than
+    /// mid-write.
     @discardableResult
     public func writeFiles(
         path: Path,
         genesisVersion: String = "unknown",
-        onConflict: ConflictResolution = .prompt
+        onConflict: ConflictResolution = .merge
     ) throws -> WriteResult {
         let previousManifest = try Manifest.read(from: Manifest.path(in: path, templateName: templateName))
         // Flatten previous manifest entries into a path→hash dict for O(1)
-        // lookup during the per-file three-way compare in `planCopy`.
+        // lookup during the per-file three-way compare.
         let previousEntries: [String: String] = previousManifest
             .map { Dictionary(uniqueKeysWithValues: $0.files.map { ($0.path, $0.hash) }) }
             ?? [:]
+        let store = ObjectStore(destination: path)
+        let planner = Planner(
+            root: path,
+            previousEntries: previousEntries,
+            store: store,
+            mergeEnabled: onConflict != .overwrite
+        )
 
         // Phase 1: plan — read-only walk that classifies every path into a
         // PlanItem and records any conflicts. No disk writes here.
@@ -239,11 +256,12 @@ public struct GenerationResult {
             let absPath = path + file.path
             switch file.contents {
                 case .file(let contents):
-                    try planFileWrite(
-                        contents: contents,
+                    try planner.planContent(
+                        newData: Data(contents.utf8),
+                        writeOp: .writeString(contents),
                         absPath: absPath,
                         relPath: file.path.string,
-                        previousEntries: previousEntries,
+                        source: file.source,
                         plan: &plan
                     )
                 case .directory:
@@ -254,18 +272,17 @@ public struct GenerationResult {
                         resultState: absPath.exists ? .unchanged : .created
                     ))
                 case .copy(let sourcePath):
-                    try planCopy(
+                    try planner.planCopy(
                         source: sourcePath,
                         destination: absPath,
                         manifestPath: file.path,
-                        root: path,
-                        previousEntries: previousEntries,
+                        templateSource: file.source,
                         plan: &plan
                     )
             }
         }
         if let previous = previousManifest {
-            try planOrphans(previous: previous, root: path, plan: &plan)
+            try planner.planOrphans(previous: previous, plan: &plan)
         }
 
         // Phase 2: resolve conflicts. `.error` short-circuits before any
@@ -281,19 +298,42 @@ public struct GenerationResult {
                     if !stdinIsATerminal() {
                         throw ConflictsError(conflicts: collectedConflicts)
                     }
-                    try resolveConflicts(plan: &plan, prompting: true, overwriteAll: false)
+                    resolveConflicts(plan: &plan) { pending in
+                        var choices: [String] = []
+                        if pending.markers != nil { choices.append("merge") }
+                        choices.append(pending.conflict.reason == .divergedOrphan ? "delete" : "overwrite")
+                        choices.append("keep")
+                        let answer = Input.readOption(options: choices, prompt: pending.prompt + " (\(choices.joined(separator: "/")))")
+                        switch answer {
+                            case "merge": return .merge
+                            case "keep": return .keep
+                            default: return .overwrite
+                        }
+                    }
                 case .overwrite:
-                    try resolveConflicts(plan: &plan, prompting: false, overwriteAll: true)
+                    resolveConflicts(plan: &plan) { _ in .overwrite }
                 case .keep:
-                    try resolveConflicts(plan: &plan, prompting: false, overwriteAll: false)
+                    resolveConflicts(plan: &plan) { _ in .keep }
+                case .merge:
+                    resolveConflicts(plan: &plan) { _ in .merge }
             }
         }
 
         // Phase 3: apply. Every PlanItem now has a definite op.
+        for staleTemp in plan.staleTemps {
+            try staleTemp.delete()
+        }
+        for (hash, data) in plan.objects {
+            try store.write(data, hash: hash)
+        }
         var fileResults: [FileResult] = []
         var entries: [Manifest.FileEntry] = []
+        var reportEntries: [ConflictReport.Entry] = []
         for item in plan.items {
             try applyItem(item, root: path, fileResults: &fileResults, entries: &entries)
+            if let entry = item.reportEntry {
+                reportEntries.append(entry)
+            }
         }
 
         // Manifest write happens AFTER the apply loop on purpose: the loop's
@@ -304,7 +344,60 @@ public struct GenerationResult {
         let manifest = Manifest(genesisVersion: genesisVersion, options: context, files: entries)
         try manifest.write(to: Manifest.path(in: path, templateName: templateName))
 
-        return WriteResult(files: fileResults)
+        let reportPath = ConflictReport.path(in: path, templateName: templateName)
+        var report: ConflictReport?
+        if reportEntries.isEmpty {
+            if reportPath.exists {
+                try reportPath.delete()
+            }
+        } else {
+            let newReport = ConflictReport(
+                template: templateName,
+                templatePath: templatePath?.absolute().string,
+                genesisVersion: genesisVersion,
+                options: context,
+                conflicts: reportEntries
+            )
+            try newReport.write(to: reportPath)
+            report = newReport
+        }
+
+        try pruneObjects(store: store, root: path)
+
+        return WriteResult(
+            files: fileResults,
+            conflictReport: report,
+            conflictReportPath: report == nil ? nil : reportPath
+        )
+    }
+
+    /// Deletes objects that no manifest or conflict report in the destination
+    /// refers to. Reads every template's manifest, since several templates can
+    /// share one destination and one store.
+    private func pruneObjects(store: ObjectStore, root: Path) throws {
+        var keeping: Set<String> = []
+        let manifestsDir = root + ".genesis/manifests"
+        if manifestsDir.isDirectory {
+            for path in try manifestsDir.children() where path.extension == "json" {
+                if let manifest = try? Manifest.read(from: path) {
+                    keeping.formUnion(manifest.files.map { $0.hash })
+                }
+            }
+        }
+        let conflictsDir = root + ".genesis/conflicts"
+        if conflictsDir.isDirectory {
+            for path in try conflictsDir.children() where path.extension == "json" {
+                if let report = try? ConflictReport.read(from: path) {
+                    for objectPath in report.conflicts.flatMap({ $0.objectPaths }) {
+                        let components = Path(objectPath).components
+                        if components.count >= 2 {
+                            keeping.insert(components[components.count - 2] + components[components.count - 1])
+                        }
+                    }
+                }
+            }
+        }
+        try store.prune(keeping: keeping)
     }
 
     // MARK: - Plan model
@@ -318,6 +411,11 @@ public struct GenerationResult {
         /// paths the copy-walk already accounted for (the orphan pass would
         /// otherwise double-count a user-edited file inside a copy dir).
         var handledPaths: Set<String> = []
+        /// Contents to add to the object store, keyed by hash.
+        var objects: [String: Data] = [:]
+        /// Leftover `.<dirname>.genesis-tmp` staging paths from older versions
+        /// or a crashed run, deleted in the apply phase.
+        var staleTemps: [Path] = []
 
         mutating func append(_ item: PlanItem) {
             handledPaths.insert(item.relPath)
@@ -333,6 +431,8 @@ public struct GenerationResult {
         var manifestHash: String?
         var pruneParentsAfterDelete: Bool = false
         var pendingConflict: PendingConflict?
+        /// Set when the resolved conflict is left for a resolver.
+        var reportEntry: ConflictReport.Entry?
 
         enum Op {
             case writeString(String)
@@ -341,320 +441,338 @@ public struct GenerationResult {
             case delete
             case noop
         }
+
+        mutating func apply(_ outcome: Outcome) {
+            op = outcome.op
+            resultState = outcome.state
+            manifestHash = outcome.manifestHash
+            pruneParentsAfterDelete = outcome.pruneParents
+        }
     }
 
-    /// Holds enough information to enact either side of a conflict — if the
-    /// policy resolves to "overwrite" we apply `overwriteOp` and friends; if
-    /// it resolves to "keep" the item stays at its default `.noop` /
-    /// `.keptOrphan` shape (which is how the planner constructs it).
+    /// One way a conflict can end up.
+    fileprivate struct Outcome {
+        var op: PlanItem.Op
+        var state: FileResult.State
+        var manifestHash: String?
+        var pruneParents: Bool = false
+    }
+
+    fileprivate enum Choice {
+        case merge
+        case overwrite
+        case keep
+    }
+
+    /// Holds every way a conflict can be resolved. The item starts in the
+    /// `keep` shape and `resolveConflicts` swaps in the chosen outcome.
     fileprivate struct PendingConflict {
         let conflict: Conflict
-        let overwriteOp: PlanItem.Op
-        let overwriteHash: String?
-        let overwriteState: FileResult.State
-        let overwritePruneParents: Bool
-        /// Question shown to the user in `.prompt` mode. Different wording for
-        /// each conflict reason makes the prompts feel less generic.
+        /// Template wins.
+        let overwrite: Outcome
+        /// User wins. Carries the previous manifest hash forward so the file
+        /// keeps its base for the next generation.
+        let keep: Outcome
+        /// Write conflict markers. Nil when no text merge is possible
+        /// (binary content, orphans), in which case `.merge` keeps the
+        /// user's version and records it in the report.
+        let markers: Outcome?
+        /// Recorded in the conflict report when resolved by merging.
+        let reportEntry: ConflictReport.Entry
+        /// Question shown to the user in `.prompt` mode.
         let prompt: String
     }
 
-    // MARK: - Plan: top-level .file
+    // MARK: - Plan
 
-    /// Plans a top-level `.file` write. Cases:
-    /// - dest doesn't exist → `.created`
-    /// - dest exists, content matches new → `.unchanged`
-    /// - dest exists, content matches previous manifest entry → safe overwrite (`.modified`)
-    /// - dest exists, content matches neither → conflict (`userEdit` if there
-    ///   was a previous entry, `collision` if not)
-    private func planFileWrite(
-        contents: String,
-        absPath: Path,
-        relPath: String,
-        previousEntries: [String: String],
-        plan: inout Plan
-    ) throws {
-        let newHash = Hasher.sha256(contents)
+    fileprivate struct Planner {
+        let root: Path
+        let previousEntries: [String: String]
+        let store: ObjectStore
+        let mergeEnabled: Bool
 
-        guard absPath.exists else {
-            plan.append(.init(
-                absPath: absPath,
-                relPath: relPath,
-                op: .writeString(contents),
-                resultState: .created,
-                manifestHash: newHash
-            ))
-            return
+        private func objectPath(_ hash: String) -> String {
+            return (try? relativePath(of: store.path(for: hash), to: root)) ?? store.path(for: hash).string
         }
 
-        let diskHash = (try? Hasher.sha256(file: absPath)) ?? ""
-        if diskHash == newHash {
-            plan.append(.init(
-                absPath: absPath,
-                relPath: relPath,
-                op: .noop,
-                resultState: .unchanged,
-                manifestHash: newHash
-            ))
-            return
-        }
-
-        let previousHash = previousEntries[relPath]
-        if let previousHash = previousHash, diskHash == previousHash {
-            // Template-owned and unchanged since last gen — safe to rewrite.
-            plan.append(.init(
-                absPath: absPath,
-                relPath: relPath,
-                op: .writeString(contents),
-                resultState: .modified,
-                manifestHash: newHash
-            ))
-            return
-        }
-
-        if previousHash == newHash {
-            // Only the user changed this file — the template output is the
-            // same as last time, so there's nothing to bring in. Keep the
-            // user's edits and carry the previous hash forward as the base.
-            plan.append(.init(
-                absPath: absPath,
-                relPath: relPath,
-                op: .noop,
-                resultState: .unchanged,
-                manifestHash: newHash
-            ))
-            return
-        }
-
-        // User has diverged from the previous template output (or there's no
-        // previous output and they had something here already). Conflict.
-        let reason: Conflict.Reason = previousHash != nil ? .userEdit : .collision
-        plan.append(.init(
-            absPath: absPath,
-            relPath: relPath,
-            op: .noop,
-            resultState: .keptOrphan,
-            manifestHash: nil,
-            pendingConflict: .init(
-                conflict: Conflict(path: Path(relPath), reason: reason),
-                overwriteOp: .writeString(contents),
-                overwriteHash: newHash,
-                overwriteState: .modified,
-                overwritePruneParents: false,
-                prompt: reason == .userEdit
-                    ? "\(absPath) has been modified since last generation. Overwrite?"
-                    : "\(absPath) exists but wasn't previously generated. Overwrite?"
-            )
-        ))
-    }
-
-    // MARK: - Plan: copy
-
-    private func planCopy(
-        source: Path,
-        destination: Path,
-        manifestPath: Path,
-        root: Path,
-        previousEntries: [String: String],
-        plan: inout Plan
-    ) throws {
-        if source.isFile {
-            try planCopyFile(
-                source: source,
-                destination: destination,
-                relPath: manifestPath.string,
-                previousEntries: previousEntries,
-                plan: &plan
-            )
-            return
-        }
-
-        // Defensive: clear stale `.<dirname>.genesis-tmp` from an older
-        // version that used dir-level staging or a crashed prior run.
-        _ = try makeTempPath(next: destination)
-
-        // Recording the destination dir as handled keeps it from looking like
-        // an orphan if it's somehow tracked (it isn't — directories aren't in
-        // the manifest — but defensive).
-        for sourceChild in try source.recursiveChildren() {
-            let relativeToSource = try relativePath(of: sourceChild, to: source)
-            let destChild = destination + Path(relativeToSource)
-            if sourceChild.isDirectory {
-                plan.append(.init(
-                    absPath: destChild,
-                    relPath: try relativePath(of: destChild, to: root),
-                    op: .mkdir,
-                    resultState: nil // directories inside copy dirs are bookkeeping only
-                ))
-                continue
+        /// Plans a write of generated content (inline, rendered, or copied).
+        /// Cases, comparing disk with the previous output (base) and the new
+        /// output:
+        /// - dest doesn't exist → `.created`
+        /// - disk matches new → `.unchanged`
+        /// - disk matches base → template-only change, safe overwrite (`.modified`)
+        /// - new matches base → user-only change, keep it (`.unchanged`)
+        /// - all three differ → 3-way merge: clean → `.merged`; overlapping,
+        ///   binary, or no base → conflict (`userEdit`, or `collision` if
+        ///   the file was never generated)
+        func planContent(
+            newData: Data,
+            writeOp: PlanItem.Op,
+            absPath: Path,
+            relPath: String,
+            source: String?,
+            plan: inout Plan
+        ) throws {
+            let newHash = Hasher.sha256(newData)
+            let newIsText = ObjectStore.isStorable(newData)
+            if newIsText {
+                plan.objects[newHash] = newData
             }
-            guard sourceChild.isFile else { continue }
-            let relativeToRoot = try relativePath(of: destChild, to: root)
-            try planCopyFile(
-                source: sourceChild,
-                destination: destChild,
-                relPath: relativeToRoot,
-                previousEntries: previousEntries,
+
+            guard absPath.exists else {
+                plan.append(.init(
+                    absPath: absPath,
+                    relPath: relPath,
+                    op: writeOp,
+                    resultState: .created,
+                    manifestHash: newHash
+                ))
+                return
+            }
+
+            let diskData: Data = (try? absPath.read()) ?? Data()
+            let diskHash = Hasher.sha256(diskData)
+            if diskHash == newHash {
+                plan.append(.init(
+                    absPath: absPath,
+                    relPath: relPath,
+                    op: .noop,
+                    resultState: .unchanged,
+                    manifestHash: newHash
+                ))
+                return
+            }
+
+            let previousHash = previousEntries[relPath]
+            if let previousHash = previousHash, diskHash == previousHash {
+                // Template-owned and unchanged since last gen — safe to rewrite.
+                plan.append(.init(
+                    absPath: absPath,
+                    relPath: relPath,
+                    op: writeOp,
+                    resultState: .modified,
+                    manifestHash: newHash
+                ))
+                return
+            }
+
+            if previousHash == newHash {
+                // Only the user changed this file — the template output is the
+                // same as last time, so there's nothing to bring in. Keep the
+                // user's edits and carry the previous hash forward as the base.
+                plan.append(.init(
+                    absPath: absPath,
+                    relPath: relPath,
+                    op: .noop,
+                    resultState: .unchanged,
+                    manifestHash: newHash
+                ))
+                return
+            }
+
+            // Both sides changed (or the file was never generated).
+            let reason: Conflict.Reason = previousHash != nil ? .userEdit : .collision
+            let diskIsText = ObjectStore.isStorable(diskData)
+            if diskIsText {
+                plan.objects[diskHash] = diskData
+            }
+            let baseData = previousHash.flatMap { store.read($0) }
+
+            var markers: Outcome?
+            if mergeEnabled,
+               newIsText, diskIsText,
+               let ours = String(data: diskData, encoding: .utf8),
+               let theirs = String(data: newData, encoding: .utf8) {
+                let base = baseData.flatMap { String(data: $0, encoding: .utf8) }
+                switch TextMerge.merge(ours: ours, base: base, theirs: theirs) {
+                    case .clean(let merged):
+                        plan.append(.init(
+                            absPath: absPath,
+                            relPath: relPath,
+                            op: .writeString(merged),
+                            resultState: .merged,
+                            manifestHash: newHash
+                        ))
+                        return
+                    case .conflicted(let text):
+                        markers = Outcome(op: .writeString(text), state: .conflicted, manifestHash: newHash)
+                }
+            }
+
+            let keep = Outcome(op: .noop, state: .skipped, manifestHash: previousHash)
+            plan.append(.init(
+                absPath: absPath,
+                relPath: relPath,
+                op: keep.op,
+                resultState: keep.state,
+                manifestHash: keep.manifestHash,
+                pendingConflict: .init(
+                    conflict: Conflict(path: Path(relPath), reason: reason),
+                    overwrite: Outcome(op: writeOp, state: .modified, manifestHash: newHash),
+                    keep: keep,
+                    markers: markers,
+                    reportEntry: ConflictReport.Entry(
+                        path: relPath,
+                        reason: reason,
+                        status: markers != nil ? .conflictMarkers : .keptLocal,
+                        source: source,
+                        base: baseData != nil ? previousHash.map(objectPath) : nil,
+                        ours: diskIsText ? objectPath(diskHash) : nil,
+                        theirs: newIsText ? objectPath(newHash) : nil
+                    ),
+                    prompt: reason == .userEdit
+                        ? "\(absPath) has been modified since last generation."
+                        : "\(absPath) exists but wasn't previously generated."
+                )
+            ))
+        }
+
+        func planCopy(
+            source: Path,
+            destination: Path,
+            manifestPath: Path,
+            templateSource: String?,
+            plan: inout Plan
+        ) throws {
+            if source.isFile {
+                try planCopyFile(
+                    source: source,
+                    destination: destination,
+                    relPath: manifestPath.string,
+                    templateSource: templateSource,
+                    plan: &plan
+                )
+                return
+            }
+
+            let staleTemp = destination.parent() + ".\(destination.lastComponent).genesis-tmp"
+            if staleTemp.exists {
+                plan.staleTemps.append(staleTemp)
+            }
+
+            for sourceChild in try source.recursiveChildren() {
+                let relativeToSource = try relativePath(of: sourceChild, to: source)
+                let destChild = destination + Path(relativeToSource)
+                if sourceChild.isDirectory {
+                    plan.append(.init(
+                        absPath: destChild,
+                        relPath: try relativePath(of: destChild, to: root),
+                        op: .mkdir,
+                        resultState: nil // directories inside copy dirs are bookkeeping only
+                    ))
+                    continue
+                }
+                guard sourceChild.isFile else { continue }
+                try planCopyFile(
+                    source: sourceChild,
+                    destination: destChild,
+                    relPath: try relativePath(of: destChild, to: root),
+                    templateSource: templateSource.map { $0 + "/" + relativeToSource },
+                    plan: &plan
+                )
+            }
+
+            // The destination directory itself needs to exist even if source had
+            // no children — schedule an mkdir for it (no-op if already there).
+            let destinationRelPath = try relativePath(of: destination, to: root)
+            if !plan.handledPaths.contains(where: { $0.hasPrefix(destinationRelPath + "/") }) {
+                plan.items.append(.init(
+                    absPath: destination,
+                    relPath: destinationRelPath,
+                    op: .mkdir,
+                    resultState: nil
+                ))
+            }
+        }
+
+        private func planCopyFile(
+            source: Path,
+            destination: Path,
+            relPath: String,
+            templateSource: String?,
+            plan: inout Plan
+        ) throws {
+            let data: Data = try source.read()
+            try planContent(
+                newData: data,
+                writeOp: .copyFile(from: source),
+                absPath: destination,
+                relPath: relPath,
+                source: templateSource,
                 plan: &plan
             )
         }
 
-        // The destination directory itself needs to exist even if source had
-        // no children — schedule an mkdir for it (no-op if already there).
-        if !plan.handledPaths.contains(where: { $0.hasPrefix(try! relativePath(of: destination, to: root) + "/") }) {
-            plan.items.append(.init(
-                absPath: destination,
-                relPath: try relativePath(of: destination, to: root),
-                op: .mkdir,
-                resultState: nil
-            ))
-        }
-    }
+        func planOrphans(previous: Manifest, plan: inout Plan) throws {
+            let orphans = previous.files.filter { !plan.handledPaths.contains($0.path) }
+            for orphan in orphans {
+                let absPath = root + Path(orphan.path)
+                guard absPath.exists else { continue }
+                let diskData: Data = (try? absPath.read()) ?? Data()
+                let diskHash = Hasher.sha256(diskData)
 
-    /// Plans a single file copy with the same three-way compare as `.file`:
-    /// see `planFileWrite` for the case table — this is the same shape with
-    /// `copyFile` instead of `writeString`.
-    private func planCopyFile(
-        source: Path,
-        destination: Path,
-        relPath: String,
-        previousEntries: [String: String],
-        plan: inout Plan
-    ) throws {
-        let newHash = try Hasher.sha256(file: source)
+                if diskHash == orphan.hash {
+                    // Clean orphan — template-owned, no user changes. Always safe
+                    // to delete; not a conflict.
+                    plan.append(.init(
+                        absPath: absPath,
+                        relPath: orphan.path,
+                        op: .delete,
+                        resultState: .removed,
+                        manifestHash: nil,
+                        pruneParentsAfterDelete: true
+                    ))
+                    continue
+                }
 
-        guard destination.exists else {
-            plan.append(.init(
-                absPath: destination,
-                relPath: relPath,
-                op: .copyFile(from: source),
-                resultState: .created,
-                manifestHash: newHash
-            ))
-            return
-        }
-
-        let diskHash = (try? Hasher.sha256(file: destination)) ?? ""
-        if diskHash == newHash {
-            // Source happens to match disk byte-for-byte — no write needed.
-            plan.append(.init(
-                absPath: destination,
-                relPath: relPath,
-                op: .noop,
-                resultState: .unchanged,
-                manifestHash: newHash
-            ))
-            return
-        }
-
-        let previousHash = previousEntries[relPath]
-        if let previousHash = previousHash, diskHash == previousHash {
-            plan.append(.init(
-                absPath: destination,
-                relPath: relPath,
-                op: .copyFile(from: source),
-                resultState: .modified,
-                manifestHash: newHash
-            ))
-            return
-        }
-
-        if previousHash == newHash {
-            // Only the user changed this file — the template output is the
-            // same as last time, so there's nothing to bring in. Keep the
-            // user's edits and carry the previous hash forward as the base.
-            plan.append(.init(
-                absPath: destination,
-                relPath: relPath,
-                op: .noop,
-                resultState: .unchanged,
-                manifestHash: newHash
-            ))
-            return
-        }
-
-        let reason: Conflict.Reason = previousHash != nil ? .userEdit : .collision
-        plan.append(.init(
-            absPath: destination,
-            relPath: relPath,
-            op: .noop,
-            resultState: .keptOrphan,
-            manifestHash: nil,
-            pendingConflict: .init(
-                conflict: Conflict(path: Path(relPath), reason: reason),
-                overwriteOp: .copyFile(from: source),
-                overwriteHash: newHash,
-                overwriteState: .modified,
-                overwritePruneParents: false,
-                prompt: reason == .userEdit
-                    ? "\(destination) has been modified since last generation. Overwrite?"
-                    : "\(destination) exists but wasn't previously generated. Overwrite?"
-            )
-        ))
-    }
-
-    // MARK: - Plan: orphans
-
-    private func planOrphans(previous: Manifest, root: Path, plan: inout Plan) throws {
-        let orphans = previous.files.filter { !plan.handledPaths.contains($0.path) }
-        for orphan in orphans {
-            let absPath = root + Path(orphan.path)
-            guard absPath.exists else { continue }
-            let currentHash = (try? Hasher.sha256(file: absPath)) ?? ""
-
-            if currentHash == orphan.hash {
-                // Clean orphan — template-owned, no user changes. Always safe
-                // to delete; not a conflict.
+                // Diverged orphan — user has edited a file the template wants to
+                // remove. Conflict.
+                let diskIsText = ObjectStore.isStorable(diskData)
+                if diskIsText {
+                    plan.objects[diskHash] = diskData
+                }
+                let keep = Outcome(op: .noop, state: .keptOrphan, manifestHash: nil)
                 plan.append(.init(
                     absPath: absPath,
                     relPath: orphan.path,
-                    op: .delete,
-                    resultState: .removed,
+                    op: keep.op,
+                    resultState: keep.state,
                     manifestHash: nil,
-                    pruneParentsAfterDelete: true
+                    pendingConflict: .init(
+                        conflict: Conflict(path: Path(orphan.path), reason: .divergedOrphan),
+                        overwrite: Outcome(op: .delete, state: .removed, manifestHash: nil, pruneParents: true),
+                        keep: keep,
+                        markers: nil,
+                        reportEntry: ConflictReport.Entry(
+                            path: orphan.path,
+                            reason: .divergedOrphan,
+                            status: .keptLocal,
+                            base: store.read(orphan.hash) != nil ? objectPath(orphan.hash) : nil,
+                            ours: diskIsText ? objectPath(diskHash) : nil
+                        ),
+                        prompt: "\(absPath) is no longer in the template but you've modified it."
+                    )
                 ))
-                continue
             }
-
-            // Diverged orphan — user has edited a file the template wants to
-            // remove. Conflict.
-            plan.append(.init(
-                absPath: absPath,
-                relPath: orphan.path,
-                op: .noop,
-                resultState: .keptOrphan,
-                manifestHash: nil,
-                pendingConflict: .init(
-                    conflict: Conflict(path: Path(orphan.path), reason: .divergedOrphan),
-                    overwriteOp: .delete,
-                    overwriteHash: nil,
-                    overwriteState: .removed,
-                    overwritePruneParents: true,
-                    prompt: "\(absPath) is no longer in the template but you've modified it. Delete?"
-                )
-            ))
         }
     }
 
     // MARK: - Resolve
 
-    private func resolveConflicts(plan: inout Plan, prompting: Bool, overwriteAll: Bool) throws {
+    private func resolveConflicts(plan: inout Plan, choose: (PendingConflict) -> Choice) {
         for index in plan.items.indices {
             guard let pending = plan.items[index].pendingConflict else { continue }
-
-            let chooseOverwrite: Bool
-            if prompting {
-                chooseOverwrite = Input.readBool(prompt: pending.prompt)
-            } else {
-                chooseOverwrite = overwriteAll
+            switch choose(pending) {
+                case .overwrite:
+                    plan.items[index].apply(pending.overwrite)
+                case .keep:
+                    plan.items[index].apply(pending.keep)
+                case .merge:
+                    // No text merge possible → keep the user's version, but
+                    // still record it so a resolver can deal with it.
+                    plan.items[index].apply(pending.markers ?? pending.keep)
+                    plan.items[index].reportEntry = pending.reportEntry
             }
-
-            if chooseOverwrite {
-                plan.items[index].op = pending.overwriteOp
-                plan.items[index].resultState = pending.overwriteState
-                plan.items[index].manifestHash = pending.overwriteHash
-                plan.items[index].pruneParentsAfterDelete = pending.overwritePruneParents
-            }
-            // If keep: leave op = .noop, state = .keptOrphan, no manifest entry.
             plan.items[index].pendingConflict = nil
         }
     }
@@ -715,17 +833,6 @@ public struct GenerationResult {
         return temp
     }
 
-    private func relativePath(of path: Path, to root: Path) throws -> String {
-        let absolute = path.absolute().string
-        let rootPrefix = root.absolute().string.hasSuffix("/")
-            ? root.absolute().string
-            : root.absolute().string + "/"
-        if absolute.hasPrefix(rootPrefix) {
-            return String(absolute.dropFirst(rootPrefix.count))
-        }
-        throw GeneratorError.pathOutsideRoot(path: path, root: root)
-    }
-
     private func pruneEmptyParents(of file: Path, stopAt root: Path) {
         let rootString = root.absolute().string
         let rootPrefix = rootString.hasSuffix("/") ? rootString : rootString + "/"
@@ -746,14 +853,39 @@ public struct GenerationResult {
     }
 }
 
+private func relativePath(of path: Path, to root: Path) throws -> String {
+    let absolute = path.absolute().string
+    let rootPrefix = root.absolute().string.hasSuffix("/")
+        ? root.absolute().string
+        : root.absolute().string + "/"
+    if absolute.hasPrefix(rootPrefix) {
+        return String(absolute.dropFirst(rootPrefix.count))
+    }
+    throw GeneratorError.pathOutsideRoot(path: path, root: root)
+}
+
 public struct GeneratedFile: Equatable, CustomStringConvertible {
     public let path: Path
     public let contents: Contents
+    /// The template file (or copy source) this was produced from, relative to
+    /// the template's directory. Nil for inline `contents:` and directories.
+    /// Not part of equality.
+    public let source: String?
 
     public enum Contents: Equatable {
         case file(String)
         case directory
         case copy(Path)
+    }
+
+    public init(path: Path, contents: Contents, source: String? = nil) {
+        self.path = path
+        self.contents = contents
+        self.source = source
+    }
+
+    public static func == (lhs: GeneratedFile, rhs: GeneratedFile) -> Bool {
+        return lhs.path == rhs.path && lhs.contents == rhs.contents
     }
 
     public var description: String {

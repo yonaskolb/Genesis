@@ -772,8 +772,8 @@ public class WritingTests: XCTestCase {
         let oneContents: String = try (destination + "copied/one.txt").read()
         XCTAssertEqual(oneContents, "USER EDIT", "user edit must not be overwritten in non-interactive mode")
 
-        XCTAssertEqual(result.keptOrphans.count, 1)
-        XCTAssertEqual(result.keptOrphans.first?.path.string, "copied/one.txt")
+        XCTAssertEqual(result.skipped.count, 1)
+        XCTAssertEqual(result.skipped.first?.path.string, "copied/one.txt")
 
         // two.txt wasn't edited and source didn't change → unchanged.
         XCTAssertTrue(result.unchanged.contains { $0.path.string == "copied/two.txt" })
@@ -925,8 +925,8 @@ public class WritingTests: XCTestCase {
 
         let surviving: String = try (destination + "copied/shared.txt").read()
         XCTAssertEqual(surviving, "user pre-existing", "user file must not be overwritten on first-gen collision")
-        XCTAssertEqual(result.keptOrphans.count, 1)
-        XCTAssertEqual(result.keptOrphans.first?.path.string, "copied/shared.txt")
+        XCTAssertEqual(result.skipped.count, 1)
+        XCTAssertEqual(result.skipped.first?.path.string, "copied/shared.txt")
     }
 
     /// Single-file `copy:` should get the same user-edit protection as the
@@ -962,7 +962,7 @@ public class WritingTests: XCTestCase {
 
         let survived: String = try (destination + "data.txt").read()
         XCTAssertEqual(survived, "USER EDIT")
-        XCTAssertEqual(result.keptOrphans.count, 1)
+        XCTAssertEqual(result.skipped.count, 1)
     }
 
     /// A user edit to a file the template didn't change is not a conflict:
@@ -1200,7 +1200,8 @@ public class WritingTests: XCTestCase {
         XCTAssertEqual(aAfter, "MY EDIT")
         XCTAssertEqual(bAfter, "ORPHAN EDIT")
 
-        XCTAssertEqual(result.keptOrphans.count, 2)
+        XCTAssertEqual(result.skipped.map(\.path.string), ["A.swift"])
+        XCTAssertEqual(result.keptOrphans.map(\.path.string), ["B.swift"])
         XCTAssertTrue(result.modified.isEmpty)
         XCTAssertTrue(result.removed.isEmpty)
     }

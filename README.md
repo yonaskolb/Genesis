@@ -97,6 +97,9 @@ Options:
   -n, --non-interactive        Do not prompt for required options
   -o, --options <value>        Provide option overrides, in the format --options "option1: value 1, option2: [value 2, value 3]". Escape literal commas as \,.
   -p, --option-path <value>    Path to a yaml or json file containing options
+  --on-conflict <value>        How to resolve files where the template and local edits changed the same lines: merge (default), prompt, overwrite, keep, or error
+  --resolver <value>           Command to run when conflicts remain, e.g. "claude -p"
+  --verify                     Run the template's verify command after generation
 ```
 
 ## Providing options
@@ -176,6 +179,28 @@ Options are structured input for the `Stencil` templates. They serve as document
 - **copy**: A path to copy. This can be a file or a directory
 - **context**: An optional context property path that will be passed to the template. If this resolves to an array, a file for each element will be created, using tags in `path` to differentiate them.
 - **include**: Whether the file should be written. This is a Stencil if tag without the braces. For example instead of `{% if type == 'framework' %}` you would write `type == 'framework'`
+
+## Regenerating
+
+Genesis records what it generated in `.genesis/` in the destination, so you can regenerate a project after changing the template or its options, even if you've edited the generated files since. Check `.genesis/` into source control.
+
+- `.genesis/manifests/{template}.json` lists each generated file and its hash, plus the options used.
+- `.genesis/objects/` stores the contents of each generated text file, named by that hash. This is the base for a 3-way merge.
+
+On regeneration each file is handled like this:
+
+- Only the template changed it: it's updated.
+- Only you changed it: your version is kept.
+- Both changed it: your changes and the template's are merged with `git merge-file`. If they touch the same lines, the file gets git-style conflict markers (`<<<<<<< yours`, `||||||| base`, `=======`, `>>>>>>> template`).
+- The template no longer generates it: it's deleted, unless you've edited it, in which case it's kept.
+
+Anything left to resolve is listed in `.genesis/conflicts/{template}.json`, with the base, your version, the new template output, and the template file each came from. The command exits with an error until the conflict markers are resolved.
+
+To have an agent resolve conflicts, pass a command with `--resolver`. It runs in the destination with resolution instructions on stdin and the report path in `$GENESIS_CONFLICT_REPORT`:
+
+```sh
+genesis generate template.yml --resolver "claude -p --permission-mode acceptEdits"
+```
 
 ## Stencil Templates
 Each Stencil template has all the filters available in [StencilSwiftKit](https://github.com/SwiftGen/StencilSwiftKit), and has access to all the [options](#options). See [Stencil](https://github.com/stencilproject/Stencil) for more info about tags.

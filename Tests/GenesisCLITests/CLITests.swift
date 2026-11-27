@@ -100,4 +100,45 @@ public class CLITests: XCTestCase {
         XCTAssertNil(manifest?.options["PATH"])
         XCTAssertNil(manifest?.options["HOME"])
     }
+
+    func testResolverReceivesPromptAndResolvesConflicts() throws {
+        let workDir = Path.temporary + "genesis-resolver-test-\(UUID().uuidString)"
+        try workDir.mkpath()
+        defer { try? workDir.delete() }
+
+        let templatePath = workDir + "template.yml"
+        func writeTemplate(_ value: String) throws {
+            try templatePath.write("""
+            name: ResolverTest
+            files:
+              - path: out.txt
+                contents: "\(value)"
+            """)
+        }
+        let destination = workDir + "out"
+        let cli = GenesisCLI()
+
+        try writeTemplate("one")
+        XCTAssertEqual(cli.run(arguments: ["generate", templatePath.string, "--destination", destination.string, "-n"]), 0)
+
+        try (destination + "out.txt").write("local edit")
+        try writeTemplate("two")
+        let exit = cli.run(arguments: [
+            "generate", templatePath.string,
+            "--destination", destination.string,
+            "-n",
+            "--resolver", "cat > ../prompt.txt && echo \"$GENESIS_CONFLICT_REPORT\" > ../report-path.txt && printf 'resolved' > out.txt",
+        ])
+        XCTAssertEqual(exit, 0)
+
+        let prompt: String = try (workDir + "prompt.txt").read()
+        XCTAssertTrue(prompt.contains("- out.txt (user_edit, conflict_markers)"))
+        XCTAssertTrue(prompt.contains(".genesis/conflicts/ResolverTest.json"))
+        let reportPath: String = try (workDir + "report-path.txt").read()
+        XCTAssertTrue(reportPath.hasSuffix(".genesis/conflicts/ResolverTest.json\n"))
+
+        XCTAssertEqual(try (destination + "out.txt").read(), "resolved")
+        // Everything resolved, so the report is cleaned up.
+        XCTAssertFalse((destination + ".genesis/conflicts/ResolverTest.json").exists)
+    }
 }

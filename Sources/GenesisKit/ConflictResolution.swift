@@ -5,7 +5,17 @@ import PathKit
 /// what the template last produced. Conflicts only occur in three situations
 /// — see `Conflict.Reason` — so for any clean regeneration this enum has no
 /// effect.
+///
+/// Before any policy applies, a file both sides changed is 3-way merged
+/// against the previous output from the object store. A clean merge is
+/// applied in every mode except `.overwrite`; only overlapping changes,
+/// edited orphans and binary files become conflicts.
 public enum ConflictResolution {
+    /// Write conflict markers into the file (git diff3 style) and record the
+    /// conflict in `.genesis/conflicts/{template}.json`. Binary files and
+    /// edited orphans are kept as the user has them and recorded too.
+    case merge
+
     /// Ask the user via the terminal for each conflict. Falls back to
     /// `.error` if stdin is not a TTY (callers that explicitly want
     /// "prompt or fail" don't have to detect it themselves).
@@ -71,6 +81,7 @@ public struct ConflictsError: Error, CustomStringConvertible {
         }
         lines.append("")
         lines.append("Re-run with --on-conflict <mode>:")
+        lines.append("  merge        Write conflict markers and a conflict report")
         lines.append("  overwrite    Replace local changes with the template")
         lines.append("  keep         Skip these paths, leave local changes alone")
         lines.append("  prompt       Decide each conflict interactively (requires TTY)")

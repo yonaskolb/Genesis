@@ -21,7 +21,9 @@ class GenerateCommand: Command {
 
     let nonInteractive = Flag("-n", "--non-interactive", description: "Do not prompt for required options")
 
-    let onConflict = Key<String>("--on-conflict", description: "How to resolve conflicts when the destination has diverged from the previous generation: prompt, overwrite, keep, or error. Defaults to prompt (or error when --non-interactive is set).")
+    let onConflict = Key<String>("--on-conflict", description: "How to resolve files where both the template and local edits changed the same lines: merge (write conflict markers and a report to .genesis/conflicts), prompt, overwrite, keep, or error. Defaults to merge. Non-overlapping changes are always merged, except with overwrite.")
+
+    let resolver = Key<String>("--resolver", description: "Command to run when conflicts remain after generating, e.g. \"claude -p\". It runs in the destination with resolution instructions on stdin and the report path in $GENESIS_CONFLICT_REPORT.")
 
     let verify = Flag("--verify", description: "Run the template's verify command in the destination directory after generation")
 
@@ -90,22 +92,24 @@ class GenerateCommand: Command {
             try runHook(label: "pre-gen", command: preGen, in: destinationPath)
         }
 
-        // Conflict-resolution policy: explicit `--on-conflict` always wins.
-        // Otherwise default to `.error` when running non-interactively (so CI
-        // never silently destroys user changes) and `.prompt` interactively.
+        // Conflict-resolution policy: explicit `--on-conflict` wins, otherwise
+        // merge. Merging never loses either side: overlapping changes become
+        // conflict markers, and the command exits non-zero until they're
+        // resolved.
         let resolution: ConflictResolution
         if let raw = onConflict.value {
             switch raw.lowercased() {
+                case "merge": resolution = .merge
                 case "prompt": resolution = .prompt
                 case "overwrite": resolution = .overwrite
                 case "keep": resolution = .keep
                 case "error": resolution = .error
                 default:
-                    stream.error <<< "Unknown --on-conflict mode: \(raw). Expected one of: prompt, overwrite, keep, error."
+                    stream.error <<< "Unknown --on-conflict mode: \(raw). Expected one of: merge, prompt, overwrite, keep, error."
                     exit(1)
             }
         } else {
-            resolution = nonInteractive.value ? .error : .prompt
+            resolution = .merge
         }
 
         let writeResult: WriteResult
@@ -125,6 +129,10 @@ class GenerateCommand: Command {
         if !changes.isEmpty {
             stream.out <<< ""
             stream.out <<< changes
+        }
+
+        if let report = writeResult.conflictReport, let reportPath = writeResult.conflictReportPath {
+            try handleConflicts(report: report, reportPath: reportPath, destination: destinationPath)
         }
 
         if let postGen = template.section.postGen, !postGen.isEmpty {
@@ -148,13 +156,66 @@ class GenerateCommand: Command {
     /// template manifest, not user input — so anyone running `genesis generate`
     /// against a template is trusting that template's author. Don't run a
     /// template from an untrusted source without reading its hooks.
-    private func runHook(label: String, command: String, in directory: Path) throws {
+    /// Runs the `--resolver` command if there is one, then reports what's
+    /// still unresolved. Exits non-zero while conflict markers remain, so
+    /// post-gen and verify hooks don't run against a half-merged tree.
+    private func handleConflicts(report: ConflictReport, reportPath: Path, destination: Path) throws {
+        let relativeReportPath = reportPath.string.hasPrefix(destination.string + "/")
+            ? String(reportPath.string.dropFirst(destination.string.count + 1))
+            : reportPath.string
+        var remaining = report.conflicts
+
+        if let resolver = resolver.value, !resolver.isEmpty {
+            try runHook(
+                label: "resolver",
+                command: resolver,
+                in: destination,
+                input: report.agentPrompt(reportPath: relativeReportPath),
+                environment: ["GENESIS_CONFLICT_REPORT": reportPath.string]
+            )
+            remaining = try ConflictReport.refresh(at: reportPath, destination: destination)
+            let resolvedCount = report.conflicts.count - remaining.count
+            stream.out <<< "\nResolver resolved \(resolvedCount) of \(report.conflicts.count) conflict\(report.conflicts.count == 1 ? "" : "s")"
+        }
+
+        guard !remaining.isEmpty else { return }
+        stream.out <<< "\nUnresolved conflicts (details in \(relativeReportPath)):"
+        for entry in remaining {
+            let label = entry.status == .conflictMarkers ? "markers" : "kept local"
+            stream.out <<< "  \(label.padding(toLength: 10, withPad: " ", startingAt: 0))  \(entry.path)"
+        }
+        if remaining.contains(where: { $0.status == .conflictMarkers }) {
+            stream.error <<< "\nResolve the conflict markers, or re-run with --resolver \"claude -p\" to have an agent do it."
+            exit(1)
+        }
+    }
+
+    private func runHook(
+        label: String,
+        command: String,
+        in directory: Path,
+        input: String? = nil,
+        environment: [String: String] = [:]
+    ) throws {
         stream.out <<< "\nRunning \(label): \(command)"
         let process = Process()
         process.launchPath = "/bin/bash"
         process.arguments = ["-c", command]
         process.currentDirectoryPath = directory.string
+        if !environment.isEmpty {
+            process.environment = ProcessInfo.processInfo.environment.merging(environment) { $1 }
+        }
+        var inputPipe: Pipe?
+        if input != nil {
+            let pipe = Pipe()
+            process.standardInput = pipe
+            inputPipe = pipe
+        }
         try process.run()
+        if let input = input, let pipe = inputPipe {
+            pipe.fileHandleForWriting.write(Data(input.utf8))
+            pipe.fileHandleForWriting.closeFile()
+        }
         process.waitUntilExit()
         if process.terminationStatus != 0 {
             stream.error <<< "\(label) failed with exit code \(process.terminationStatus)"
