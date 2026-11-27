@@ -21,6 +21,8 @@ class GenerateCommand: Command {
 
     let nonInteractive = Flag("-n", "--non-interactive", description: "Do not prompt for required options")
 
+    let onConflict = Key<String>("--on-conflict", description: "How to resolve conflicts when the destination has diverged from the previous generation: prompt, overwrite, keep, or error. Defaults to prompt (or error when --non-interactive is set).")
+
     let verify = Flag("--verify", description: "Run the template's verify command in the destination directory after generation")
 
     let stream: Streams
@@ -88,11 +90,35 @@ class GenerateCommand: Command {
             try runHook(label: "pre-gen", command: preGen, in: destinationPath)
         }
 
-        let writeResult = try result.writeFiles(
-            path: destinationPath,
-            genesisVersion: GenesisCLI.version,
-            interactive: !nonInteractive.value
-        )
+        // Conflict-resolution policy: explicit `--on-conflict` always wins.
+        // Otherwise default to `.error` when running non-interactively (so CI
+        // never silently destroys user changes) and `.prompt` interactively.
+        let resolution: ConflictResolution
+        if let raw = onConflict.value {
+            switch raw.lowercased() {
+                case "prompt": resolution = .prompt
+                case "overwrite": resolution = .overwrite
+                case "keep": resolution = .keep
+                case "error": resolution = .error
+                default:
+                    stream.error <<< "Unknown --on-conflict mode: \(raw). Expected one of: prompt, overwrite, keep, error."
+                    exit(1)
+            }
+        } else {
+            resolution = nonInteractive.value ? .error : .prompt
+        }
+
+        let writeResult: WriteResult
+        do {
+            writeResult = try result.writeFiles(
+                path: destinationPath,
+                genesisVersion: GenesisCLI.version,
+                onConflict: resolution
+            )
+        } catch let error as ConflictsError {
+            stream.error <<< error.description
+            exit(1)
+        }
 
         stream.out <<< writeResult.description
         let changes = writeResult.changedDescription()

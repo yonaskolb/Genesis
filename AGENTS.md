@@ -18,9 +18,16 @@ Swift CLI + library for scaffolding projects from YAML/JSON templates. Templates
 
 ## Key behavior notes
 
-- `GenerationResult.writeFiles` returns a `WriteResult` and handles three content cases: string write, directory mkpath, or filesystem copy (deletes destination first). Writes `.genesis/manifests/{templateName}.json` alongside.
-- Orphan pruning: on regen, files in the previous manifest but not the new output are checked by hash. Identical → delete and report as `.removed` (plus empty-parent cleanup, which refuses to descend into `.genesis/`); diverged + interactive → prompt via `Input.readBool`; diverged + non-interactive → `.keptOrphan` (manual cleanup).
-- `copy:` of a directory is wholesale-replacement (delete + copy). Fine-grained per-file protection is scoped in [TemplateGenerator.swift](Sources/GenesisKit/TemplateGenerator.swift) as a TODO — the manifest already tracks per-file hashes inside copied dirs, so the data's there.
+- `GenerationResult.writeFiles` runs in three internal phases — **plan** (read-only walk that classifies every path into a `PlanItem` and records `Conflict`s), **resolve** (apply `onConflict` policy), **apply** (execute writes/deletes, then write the manifest). The split is what makes `.error` mode atomic: conflicts get detected before any disk mutation, and a throw leaves the destination untouched. Phases are private; no public `plan()` API yet.
+- `onConflict: ConflictResolution` (defined in [ConflictResolution.swift](Sources/GenesisKit/ConflictResolution.swift)) replaces the old `interactive: Bool` writeFiles parameter. Values:
+  - `.prompt` — ask via `Input.readBool` for each conflict; falls back to `.error` if `stdinIsATerminal()` returns false.
+  - `.overwrite` — template wins (clobber edits, delete diverged orphans).
+  - `.keep` — user wins (skip the write/delete, emit `.keptOrphan`).
+  - `.error` — throw `ConflictsError` listing every conflict; no writes happen.
+- A `Conflict` has one of three reasons: `.userEdit` (template-owned file edited since last gen), `.collision` (dest file exists with no previous manifest entry — typically first-gen overlap), `.divergedOrphan` (orphan file the user has modified). Clean regenerations produce zero conflicts; the policy is a no-op for them.
+- Top-level `.file` and `.copy` share the same conflict model — three-way compare of disk hash vs previous-manifest hash vs new-source hash. Template-owned + clean → safe overwrite. User-added files inside a managed copy dir (no manifest entry, not in source) are preserved silently and invisible to `WriteResult`.
+- The plan's `handledPaths: Set<String>` lets the orphan pass skip paths the copy walk already accounted for — prevents double-counting a user-edited file inside a copy dir.
+- CLI flag: `--on-conflict <prompt|overwrite|keep|error>` ([GenerateCommand.swift](Sources/GenesisCLI/GenerateCommand.swift)). `--non-interactive` defaults `--on-conflict` to `.error` when unspecified.
 - `replaceString` only renders if the string contains `{` — cheap skip for plain strings.
 - `option.set` (defaults to `name`) and `option.branch` exist in the model but branching is commented out in the generator — treat as unimplemented.
 - `--options` parses as comma-separated `key: value` pairs; commas inside values aren't escapable.

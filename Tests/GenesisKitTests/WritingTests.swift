@@ -76,7 +76,7 @@ public class WritingTests: XCTestCase {
         let secondFiles = [File(type: .contents("a"), path: "A.swift")]
         let secondTemplate = GenesisTemplate(name: "ModifiedTest", path: "", section: TemplateSection(files: secondFiles))
         let secondResult = try TemplateGenerator(template: secondTemplate).generate(context: [:], interactive: false)
-        let result = try secondResult.writeFiles(path: destination, genesisVersion: "test", interactive: false)
+        let result = try secondResult.writeFiles(path: destination, genesisVersion: "test", onConflict: .keep)
 
         XCTAssertTrue((destination + "B.swift").exists)
         XCTAssertTrue(result.removed.isEmpty)
@@ -454,6 +454,856 @@ public class WritingTests: XCTestCase {
         XCTAssertTrue((destination + "copied/one.txt").exists)
         XCTAssertEqual(result.created.count, 1)
     }
+
+    /// First generation into a destination that already has unrelated files
+    /// must not touch them, and must not surface them as orphans or kept
+    /// orphans — there's no manifest yet, so there's nothing to compare against.
+    /// Regression guard: without this test, someone could reintroduce an
+    /// "orphan scan of everything on disk" and silently delete user files.
+    func testFirstGenerationIgnoresPreExistingFiles() throws {
+        let destination = fixturePath + "first-gen-preexisting"
+        if destination.exists {
+            try destination.delete()
+        }
+        defer { try? destination.delete() }
+
+        try destination.mkpath()
+        try (destination + "user-file.txt").write("user content")
+        try (destination + "nested").mkpath()
+        try (destination + "nested/another.txt").write("more user content")
+
+        let files = [File(type: .contents("generated"), path: "Generated.swift")]
+        let template = GenesisTemplate(name: "FirstGenPreexisting", path: "", section: TemplateSection(files: files))
+        let result = try TemplateGenerator(template: template)
+            .generate(context: [:], interactive: false)
+            .writeFiles(path: destination, genesisVersion: "test")
+
+        XCTAssertEqual(result.created.count, 1)
+        XCTAssertTrue(result.keptOrphans.isEmpty, "no manifest means no orphan scan")
+        XCTAssertTrue(result.removed.isEmpty)
+        XCTAssertFalse(result.description.contains("kept orphans"), "description must not mention kept orphans when there are none")
+        XCTAssertFalse(result.changedDescription().contains("Kept locally modified orphans"))
+
+        // User's pre-existing files must survive untouched.
+        XCTAssertTrue((destination + "user-file.txt").exists)
+        let preserved: String = try (destination + "user-file.txt").read()
+        XCTAssertEqual(preserved, "user content")
+        XCTAssertTrue((destination + "nested/another.txt").exists)
+    }
+
+    /// `.genesis/manifests/{name}.json` must survive an orphan pass even if
+    /// that pass would have otherwise pruned the `.genesis/` directory via
+    /// empty-parent cleanup. The manifest is written after pruning precisely
+    /// so this can't regress, but the explicit skip in pruneEmptyParents is
+    /// the real safety net — this test exercises it.
+    func testGenesisDirectoryIsNeverPruned() throws {
+        let destination = fixturePath + "genesis-dir-survives"
+        if destination.exists {
+            try destination.delete()
+        }
+        defer { try? destination.delete() }
+
+        // First gen: produce a single deeply-nested file whose pruning would
+        // walk up past `.genesis/` if the skip weren't in place.
+        let firstFiles = [File(type: .contents("only"), path: "deep/nested/Only.swift")]
+        let firstTemplate = GenesisTemplate(name: "GenesisDir", path: "", section: TemplateSection(files: firstFiles))
+        try TemplateGenerator(template: firstTemplate)
+            .generate(context: [:], interactive: false)
+            .writeFiles(path: destination, genesisVersion: "test")
+
+        XCTAssertTrue((destination + ".genesis/manifests/GenesisDir.json").exists)
+
+        // Second gen: produce zero files so the old one becomes an orphan,
+        // gets pruned, and the empty-parent walk climbs up the tree.
+        let secondTemplate = GenesisTemplate(name: "GenesisDir", path: "", section: TemplateSection(files: []))
+        try TemplateGenerator(template: secondTemplate)
+            .generate(context: [:], interactive: false)
+            .writeFiles(path: destination, genesisVersion: "test")
+
+        XCTAssertFalse((destination + "deep").exists, "orphan's empty parents should be pruned")
+        XCTAssertTrue((destination + ".genesis/manifests/GenesisDir.json").exists, ".genesis must survive")
+    }
+
+    /// Flipping `include:` from true to false on a regen removes the file
+    /// from the new output, which should make the previously-generated copy
+    /// an orphan — and get deleted since its hash matches.
+    func testIncludeConditionalProducesOrphan() throws {
+        let destination = fixturePath + "include-orphan"
+        if destination.exists {
+            try destination.delete()
+        }
+        defer { try? destination.delete() }
+
+        let files = [
+            File(type: .contents("always"), path: "Always.swift"),
+            File(type: .contents("optional"), path: "Optional.swift", include: "include_optional"),
+        ]
+        let template = GenesisTemplate(name: "IncludeOrphan", path: "", section: TemplateSection(files: files))
+
+        try TemplateGenerator(template: template)
+            .generate(context: ["include_optional": true], interactive: false)
+            .writeFiles(path: destination, genesisVersion: "test")
+        XCTAssertTrue((destination + "Optional.swift").exists)
+
+        let result = try TemplateGenerator(template: template)
+            .generate(context: ["include_optional": false], interactive: false)
+            .writeFiles(path: destination, genesisVersion: "test")
+
+        XCTAssertFalse((destination + "Optional.swift").exists, "excluded file should become an orphan and get pruned")
+        XCTAssertEqual(result.removed.count, 1)
+        XCTAssertEqual(result.removed.first?.path.string, "Optional.swift")
+    }
+
+    /// The genesis version string passed to writeFiles must round-trip through
+    /// the manifest so future binaries can detect cross-version regenerations.
+    func testManifestPreservesGenesisVersion() throws {
+        let destination = fixturePath + "manifest-version"
+        if destination.exists {
+            try destination.delete()
+        }
+        defer { try? destination.delete() }
+
+        let template = GenesisTemplate(
+            name: "VersionTest",
+            path: "",
+            section: TemplateSection(files: [File(type: .contents("x"), path: "X.swift")])
+        )
+        try TemplateGenerator(template: template)
+            .generate(context: [:], interactive: false)
+            .writeFiles(path: destination, genesisVersion: "4.2.1")
+
+        let manifest = try Manifest.read(from: destination + ".genesis/manifests/VersionTest.json")
+        XCTAssertEqual(manifest?.genesisVersion, "4.2.1")
+    }
+
+    /// Running the same template twice with the same context must be
+    /// idempotent — every file is `.unchanged` and no orphans appear.
+    func testRegenerationIsIdempotent() throws {
+        let destination = fixturePath + "idempotent"
+        if destination.exists {
+            try destination.delete()
+        }
+        defer { try? destination.delete() }
+
+        let files = [
+            File(type: .contents("a"), path: "A.swift"),
+            File(type: .contents("b"), path: "Nested/B.swift"),
+        ]
+        let template = GenesisTemplate(name: "Idempotent", path: "", section: TemplateSection(files: files))
+
+        try TemplateGenerator(template: template)
+            .generate(context: [:], interactive: false)
+            .writeFiles(path: destination, genesisVersion: "test")
+        let second = try TemplateGenerator(template: template)
+            .generate(context: [:], interactive: false)
+            .writeFiles(path: destination, genesisVersion: "test")
+
+        XCTAssertEqual(second.unchanged.count, 2)
+        XCTAssertTrue(second.created.isEmpty)
+        XCTAssertTrue(second.modified.isEmpty)
+        XCTAssertTrue(second.removed.isEmpty)
+        XCTAssertTrue(second.keptOrphans.isEmpty)
+        XCTAssertFalse(second.hasChanged)
+    }
+
+    /// Orphan pruning must survive multiple regeneration cycles — files added
+    /// in cycle N must be tracked and become candidates for pruning in cycle N+1.
+    func testOrphanPruningAcrossMultipleCycles() throws {
+        let destination = fixturePath + "prune-cycles"
+        if destination.exists {
+            try destination.delete()
+        }
+        defer { try? destination.delete() }
+
+        func gen(_ paths: [String]) throws -> WriteResult {
+            let files = paths.map { File(type: .contents($0), path: $0) }
+            let template = GenesisTemplate(name: "Cycles", path: "", section: TemplateSection(files: files))
+            return try TemplateGenerator(template: template)
+                .generate(context: [:], interactive: false)
+                .writeFiles(path: destination, genesisVersion: "test")
+        }
+
+        // Cycle 1: A, B
+        _ = try gen(["A.swift", "B.swift"])
+        XCTAssertTrue((destination + "A.swift").exists)
+        XCTAssertTrue((destination + "B.swift").exists)
+
+        // Cycle 2: A only → B becomes orphan and is removed.
+        let cycle2 = try gen(["A.swift"])
+        XCTAssertFalse((destination + "B.swift").exists)
+        XCTAssertEqual(cycle2.removed.count, 1)
+
+        // Cycle 3: A, C → C is new, A unchanged, nothing to prune.
+        let cycle3 = try gen(["A.swift", "C.swift"])
+        XCTAssertTrue((destination + "C.swift").exists)
+        XCTAssertEqual(cycle3.created.count, 1)
+        XCTAssertEqual(cycle3.unchanged.count, 1)
+        XCTAssertTrue(cycle3.removed.isEmpty)
+
+        // Cycle 4: empty → both A and C should be pruned.
+        let cycle4 = try gen([])
+        XCTAssertFalse((destination + "A.swift").exists)
+        XCTAssertFalse((destination + "C.swift").exists)
+        XCTAssertEqual(cycle4.removed.count, 2)
+    }
+
+    /// Context values declared at generation time must round-trip through the
+    /// manifest so a regeneration tool can read them back and re-render with
+    /// the same inputs.
+    func testManifestPersistsContextOptions() throws {
+        let destination = fixturePath + "manifest-options"
+        if destination.exists {
+            try destination.delete()
+        }
+        defer { try? destination.delete() }
+
+        let context: Context = [
+            "project": "Acme",
+            "flag": true,
+            "count": 7,
+        ]
+        let template = GenesisTemplate(
+            name: "OptionsPersist",
+            path: "",
+            section: TemplateSection(files: [File(type: .contents("x"), path: "X.swift")])
+        )
+        try TemplateGenerator(template: template)
+            .generate(context: context, interactive: false)
+            .writeFiles(path: destination, genesisVersion: "test")
+
+        let manifest = try Manifest.read(from: destination + ".genesis/manifests/OptionsPersist.json")
+        XCTAssertEqual(manifest?.options["project"] as? String, "Acme")
+        XCTAssertEqual(manifest?.options["flag"] as? Bool, true)
+        XCTAssertEqual(manifest?.options["count"] as? Int, 7)
+    }
+
+    /// Files the user added inside a managed copy directory must survive
+    /// regeneration — they're neither in the source nor in the manifest, so
+    /// we should leave them alone and not mention them in the WriteResult.
+    func testCopyDirectoryPreservesUserAddedFiles() throws {
+        let destination = fixturePath + "copy-user-added"
+        let sourceDir = fixturePath + "copy-user-added-source"
+        if destination.exists { try destination.delete() }
+        if sourceDir.exists { try sourceDir.delete() }
+        defer {
+            try? destination.delete()
+            try? sourceDir.delete()
+        }
+
+        try sourceDir.mkpath()
+        try (sourceDir + "template.txt").write("template")
+
+        let template = GenesisTemplate(
+            name: "CopyUserAdded",
+            path: "",
+            section: TemplateSection(files: [File(type: .copy(sourceDir.absolute().string), path: "copied")])
+        )
+
+        // First run: lays down template.txt and a manifest.
+        try TemplateGenerator(template: template)
+            .generate(context: [:], interactive: false)
+            .writeFiles(path: destination, genesisVersion: "test")
+
+        // User drops their own file alongside the template's content.
+        let userFile = destination + "copied/user-notes.md"
+        try userFile.write("my notes")
+        // And a nested user file, too.
+        let nestedUserFile = destination + "copied/user-dir/deep.txt"
+        try nestedUserFile.parent().mkpath()
+        try nestedUserFile.write("deep notes")
+
+        let result = try TemplateGenerator(template: template)
+            .generate(context: [:], interactive: false)
+            .writeFiles(path: destination, genesisVersion: "test")
+
+        // Template file stays unchanged, user files survive untouched.
+        XCTAssertTrue((destination + "copied/template.txt").exists)
+        XCTAssertTrue(userFile.exists)
+        XCTAssertTrue(nestedUserFile.exists)
+        let userContent: String = try userFile.read()
+        XCTAssertEqual(userContent, "my notes")
+        let nestedContent: String = try nestedUserFile.read()
+        XCTAssertEqual(nestedContent, "deep notes")
+
+        // WriteResult should not reference either user file.
+        let paths = Set(result.files.map { $0.path.string })
+        XCTAssertFalse(paths.contains("copied/user-notes.md"))
+        XCTAssertFalse(paths.contains("copied/user-dir/deep.txt"))
+    }
+
+    /// Regression guard for the old wholesale delete+swap: a user edit inside
+    /// a copy directory used to be clobbered silently. Now it should be kept
+    /// as an orphan in non-interactive mode (matching top-level orphan flow).
+    func testCopyDirectoryKeepsUserEditedFileNonInteractive() throws {
+        let destination = fixturePath + "copy-user-edit"
+        let sourceDir = fixturePath + "copy-user-edit-source"
+        if destination.exists { try destination.delete() }
+        if sourceDir.exists { try sourceDir.delete() }
+        defer {
+            try? destination.delete()
+            try? sourceDir.delete()
+        }
+
+        try sourceDir.mkpath()
+        try (sourceDir + "one.txt").write("original")
+        try (sourceDir + "two.txt").write("two")
+
+        let template = GenesisTemplate(
+            name: "CopyUserEdit",
+            path: "",
+            section: TemplateSection(files: [File(type: .copy(sourceDir.absolute().string), path: "copied")])
+        )
+
+        try TemplateGenerator(template: template)
+            .generate(context: [:], interactive: false)
+            .writeFiles(path: destination, genesisVersion: "test")
+
+        // User edits one of the copy's files.
+        try (destination + "copied/one.txt").write("USER EDIT")
+
+        // Bump the source so we'd otherwise have a reason to rewrite one.txt.
+        try (sourceDir + "one.txt").write("updated source")
+
+        let result = try TemplateGenerator(template: template)
+            .generate(context: [:], interactive: false)
+            .writeFiles(path: destination, genesisVersion: "test", onConflict: .keep)
+
+        // User's edit survived; the template didn't clobber it.
+        let oneContents: String = try (destination + "copied/one.txt").read()
+        XCTAssertEqual(oneContents, "USER EDIT", "user edit must not be overwritten in non-interactive mode")
+
+        XCTAssertEqual(result.keptOrphans.count, 1)
+        XCTAssertEqual(result.keptOrphans.first?.path.string, "copied/one.txt")
+
+        // two.txt wasn't edited and source didn't change → unchanged.
+        XCTAssertTrue(result.unchanged.contains { $0.path.string == "copied/two.txt" })
+    }
+
+    /// Changing a source file that the user hasn't touched should produce
+    /// `.modified` (template still owns it — safe to overwrite).
+    func testCopyDirectoryReportsModifiedForSourceChange() throws {
+        let destination = fixturePath + "copy-source-change"
+        let sourceDir = fixturePath + "copy-source-change-source"
+        if destination.exists { try destination.delete() }
+        if sourceDir.exists { try sourceDir.delete() }
+        defer {
+            try? destination.delete()
+            try? sourceDir.delete()
+        }
+
+        try sourceDir.mkpath()
+        try (sourceDir + "a.txt").write("v1")
+
+        let template = GenesisTemplate(
+            name: "CopySourceChange",
+            path: "",
+            section: TemplateSection(files: [File(type: .copy(sourceDir.absolute().string), path: "copied")])
+        )
+        try TemplateGenerator(template: template)
+            .generate(context: [:], interactive: false)
+            .writeFiles(path: destination, genesisVersion: "test")
+
+        try (sourceDir + "a.txt").write("v2")
+
+        let result = try TemplateGenerator(template: template)
+            .generate(context: [:], interactive: false)
+            .writeFiles(path: destination, genesisVersion: "test")
+
+        XCTAssertEqual(result.modified.count, 1)
+        let written: String = try (destination + "copied/a.txt").read()
+        XCTAssertEqual(written, "v2")
+    }
+
+    /// Files removed from the source between regenerations should flow through
+    /// the top-level orphan pass: if the user hasn't touched the old file, it
+    /// gets pruned; if they have, it's kept.
+    func testCopyDirectorySourceRemovalPrunesCleanFile() throws {
+        let destination = fixturePath + "copy-source-remove"
+        let sourceDir = fixturePath + "copy-source-remove-source"
+        if destination.exists { try destination.delete() }
+        if sourceDir.exists { try sourceDir.delete() }
+        defer {
+            try? destination.delete()
+            try? sourceDir.delete()
+        }
+
+        try sourceDir.mkpath()
+        try (sourceDir + "keep.txt").write("keep")
+        try (sourceDir + "drop.txt").write("drop")
+
+        let template = GenesisTemplate(
+            name: "CopySourceRemoval",
+            path: "",
+            section: TemplateSection(files: [File(type: .copy(sourceDir.absolute().string), path: "copied")])
+        )
+        try TemplateGenerator(template: template)
+            .generate(context: [:], interactive: false)
+            .writeFiles(path: destination, genesisVersion: "test")
+
+        // Remove drop.txt from the source.
+        try (sourceDir + "drop.txt").delete()
+
+        let result = try TemplateGenerator(template: template)
+            .generate(context: [:], interactive: false)
+            .writeFiles(path: destination, genesisVersion: "test")
+
+        XCTAssertFalse((destination + "copied/drop.txt").exists, "source-removed file should be pruned")
+        XCTAssertTrue((destination + "copied/keep.txt").exists)
+        XCTAssertEqual(result.removed.count, 1)
+        XCTAssertEqual(result.removed.first?.path.string, "copied/drop.txt")
+        XCTAssertTrue(result.keptOrphans.isEmpty)
+    }
+
+    /// Edge case of the above: if the user edited the file that the source
+    /// then removes, the orphan pass should keep it.
+    func testCopyDirectorySourceRemovalKeepsEditedFile() throws {
+        let destination = fixturePath + "copy-source-remove-edited"
+        let sourceDir = fixturePath + "copy-source-remove-edited-source"
+        if destination.exists { try destination.delete() }
+        if sourceDir.exists { try sourceDir.delete() }
+        defer {
+            try? destination.delete()
+            try? sourceDir.delete()
+        }
+
+        try sourceDir.mkpath()
+        try (sourceDir + "x.txt").write("original")
+
+        let template = GenesisTemplate(
+            name: "CopyEditedOrphan",
+            path: "",
+            section: TemplateSection(files: [File(type: .copy(sourceDir.absolute().string), path: "copied")])
+        )
+        try TemplateGenerator(template: template)
+            .generate(context: [:], interactive: false)
+            .writeFiles(path: destination, genesisVersion: "test")
+
+        // User edits, then source removes the file entirely.
+        try (destination + "copied/x.txt").write("MY EDITS")
+        try (sourceDir + "x.txt").delete()
+
+        let result = try TemplateGenerator(template: template)
+            .generate(context: [:], interactive: false)
+            .writeFiles(path: destination, genesisVersion: "test", onConflict: .keep)
+
+        XCTAssertTrue((destination + "copied/x.txt").exists, "user-edited orphan must be kept")
+        XCTAssertTrue(result.removed.isEmpty)
+        XCTAssertEqual(result.keptOrphans.count, 1)
+        let surviving: String = try (destination + "copied/x.txt").read()
+        XCTAssertEqual(surviving, "MY EDITS")
+    }
+
+    /// First generation into a destination where a user has already placed a
+    /// file at a path that the source will also produce: there's no manifest
+    /// to consult, so treat it as a collision and keep the user's file in
+    /// non-interactive mode.
+    func testCopyDirectoryCollisionWithoutManifest() throws {
+        let destination = fixturePath + "copy-collision"
+        let sourceDir = fixturePath + "copy-collision-source"
+        if destination.exists { try destination.delete() }
+        if sourceDir.exists { try sourceDir.delete() }
+        defer {
+            try? destination.delete()
+            try? sourceDir.delete()
+        }
+
+        try sourceDir.mkpath()
+        try (sourceDir + "shared.txt").write("from source")
+
+        // User had already created a file at the colliding path.
+        try (destination + "copied").mkpath()
+        try (destination + "copied/shared.txt").write("user pre-existing")
+
+        let template = GenesisTemplate(
+            name: "CopyCollision",
+            path: "",
+            section: TemplateSection(files: [File(type: .copy(sourceDir.absolute().string), path: "copied")])
+        )
+        let result = try TemplateGenerator(template: template)
+            .generate(context: [:], interactive: false)
+            .writeFiles(path: destination, genesisVersion: "test", onConflict: .keep)
+
+        let surviving: String = try (destination + "copied/shared.txt").read()
+        XCTAssertEqual(surviving, "user pre-existing", "user file must not be overwritten on first-gen collision")
+        XCTAssertEqual(result.keptOrphans.count, 1)
+        XCTAssertEqual(result.keptOrphans.first?.path.string, "copied/shared.txt")
+    }
+
+    /// Single-file `copy:` should get the same user-edit protection as the
+    /// directory case — we share the merge helper, but an explicit test locks
+    /// that in against drift.
+    func testCopyFileKeepsUserEditNonInteractive() throws {
+        let destination = fixturePath + "copy-file-edit"
+        let sourceFile = fixturePath + "copy-file-edit-source.txt"
+        if destination.exists { try destination.delete() }
+        if sourceFile.exists { try sourceFile.delete() }
+        defer {
+            try? destination.delete()
+            try? sourceFile.delete()
+        }
+
+        try sourceFile.write("v1")
+
+        let template = GenesisTemplate(
+            name: "CopyFileEdit",
+            path: "",
+            section: TemplateSection(files: [File(type: .copy(sourceFile.absolute().string), path: "data.txt")])
+        )
+        try TemplateGenerator(template: template)
+            .generate(context: [:], interactive: false)
+            .writeFiles(path: destination, genesisVersion: "test")
+
+        try (destination + "data.txt").write("USER EDIT")
+        try sourceFile.write("v2")
+
+        let result = try TemplateGenerator(template: template)
+            .generate(context: [:], interactive: false)
+            .writeFiles(path: destination, genesisVersion: "test", onConflict: .keep)
+
+        let survived: String = try (destination + "data.txt").read()
+        XCTAssertEqual(survived, "USER EDIT")
+        XCTAssertEqual(result.keptOrphans.count, 1)
+    }
+
+    /// Empty directories in the source tree should be reproduced in the
+    /// destination — recursiveChildren returns them, and we explicitly
+    /// mkpath in the copy loop.
+    func testCopyDirectoryPreservesEmptyDirectories() throws {
+        let destination = fixturePath + "copy-empty-dirs"
+        let sourceDir = fixturePath + "copy-empty-dirs-source"
+        if destination.exists { try destination.delete() }
+        if sourceDir.exists { try sourceDir.delete() }
+        defer {
+            try? destination.delete()
+            try? sourceDir.delete()
+        }
+
+        try sourceDir.mkpath()
+        try (sourceDir + "a.txt").write("a")
+        try (sourceDir + "empty-subdir").mkpath()
+
+        let template = GenesisTemplate(
+            name: "CopyEmptyDirs",
+            path: "",
+            section: TemplateSection(files: [File(type: .copy(sourceDir.absolute().string), path: "copied")])
+        )
+        try TemplateGenerator(template: template)
+            .generate(context: [:], interactive: false)
+            .writeFiles(path: destination, genesisVersion: "test")
+
+        XCTAssertTrue((destination + "copied/empty-subdir").exists, "empty source dir must be reproduced")
+        XCTAssertTrue((destination + "copied/empty-subdir").isDirectory)
+    }
+
+    // MARK: - Conflict resolution policy
+
+    /// `onConflict: .error` must throw `ConflictsError` listing every conflict
+    /// and leave the destination tree untouched. This is the v1 atomicity
+    /// guarantee — half-written trees on conflict are the headline bug we're
+    /// preventing.
+    func testOnConflictErrorThrowsAndDoesNotWrite() throws {
+        let destination = fixturePath + "on-conflict-error"
+        if destination.exists {
+            try destination.delete()
+        }
+        defer { try? destination.delete() }
+
+        // Set up a previous generation with two files we'll then edit.
+        let firstFiles = [
+            File(type: .contents("a"), path: "A.swift"),
+            File(type: .contents("b"), path: "B.swift"),
+        ]
+        let firstTemplate = GenesisTemplate(name: "ErrorMode", path: "", section: TemplateSection(files: firstFiles))
+        try TemplateGenerator(template: firstTemplate)
+            .generate(context: [:], interactive: false)
+            .writeFiles(path: destination, genesisVersion: "test")
+
+        try (destination + "A.swift").write("MY EDIT TO A")
+        try (destination + "B.swift").write("MY EDIT TO B")
+
+        // Bump the source so the template would otherwise overwrite us.
+        let secondFiles = [
+            File(type: .contents("a-new"), path: "A.swift"),
+            File(type: .contents("b-new"), path: "B.swift"),
+            File(type: .contents("c"), path: "C.swift"),
+        ]
+        let secondTemplate = GenesisTemplate(name: "ErrorMode", path: "", section: TemplateSection(files: secondFiles))
+        let result = try TemplateGenerator(template: secondTemplate).generate(context: [:], interactive: false)
+
+        // Snapshot disk state before the failing call so we can compare after.
+        let aBefore: String = try (destination + "A.swift").read()
+        let bBefore: String = try (destination + "B.swift").read()
+        XCTAssertFalse((destination + "C.swift").exists)
+
+        do {
+            _ = try result.writeFiles(path: destination, genesisVersion: "test", onConflict: .error)
+            XCTFail("expected ConflictsError")
+        } catch let error as ConflictsError {
+            XCTAssertEqual(error.conflicts.count, 2)
+            let paths = Set(error.conflicts.map { $0.path.string })
+            XCTAssertTrue(paths.contains("A.swift"))
+            XCTAssertTrue(paths.contains("B.swift"))
+            for c in error.conflicts {
+                XCTAssertEqual(c.reason, .userEdit)
+            }
+            XCTAssertTrue(error.description.contains("conflict"))
+        }
+
+        // Disk must be exactly as it was — no partial writes, no new files.
+        let aAfter: String = try (destination + "A.swift").read()
+        let bAfter: String = try (destination + "B.swift").read()
+        XCTAssertEqual(aAfter, aBefore, "A.swift must not be touched on conflict-error throw")
+        XCTAssertEqual(bAfter, bBefore, "B.swift must not be touched on conflict-error throw")
+        XCTAssertFalse((destination + "C.swift").exists, "C.swift must not be created on conflict-error throw")
+    }
+
+    /// `.overwrite` makes the template win on every conflict — user edits are
+    /// clobbered, diverged orphans are deleted.
+    func testOnConflictOverwriteClobbersUserChanges() throws {
+        let destination = fixturePath + "on-conflict-overwrite"
+        if destination.exists {
+            try destination.delete()
+        }
+        defer { try? destination.delete() }
+
+        let firstFiles = [
+            File(type: .contents("a"), path: "A.swift"),
+            File(type: .contents("b"), path: "B.swift"),
+        ]
+        try TemplateGenerator(
+            template: GenesisTemplate(name: "Overwrite", path: "", section: TemplateSection(files: firstFiles))
+        )
+        .generate(context: [:], interactive: false)
+        .writeFiles(path: destination, genesisVersion: "test")
+
+        // User edits A; B will become a diverged orphan.
+        try (destination + "A.swift").write("MY EDIT")
+        try (destination + "B.swift").write("MY EDIT TO ORPHAN")
+
+        // Drop B from the template so it's an orphan; bump A's content.
+        let secondFiles = [File(type: .contents("a-new"), path: "A.swift")]
+        let result = try TemplateGenerator(
+            template: GenesisTemplate(name: "Overwrite", path: "", section: TemplateSection(files: secondFiles))
+        )
+        .generate(context: [:], interactive: false)
+        .writeFiles(path: destination, genesisVersion: "test", onConflict: .overwrite)
+
+        // A overwritten with template's new content; B deleted despite edits.
+        let aAfter: String = try (destination + "A.swift").read()
+        XCTAssertEqual(aAfter, "a-new")
+        XCTAssertFalse((destination + "B.swift").exists)
+
+        XCTAssertTrue(result.keptOrphans.isEmpty)
+        XCTAssertEqual(result.modified.count, 1)
+        XCTAssertEqual(result.removed.count, 1)
+    }
+
+    /// `.keep` is the symmetric opposite — user always wins.
+    func testOnConflictKeepPreservesUserChanges() throws {
+        let destination = fixturePath + "on-conflict-keep"
+        if destination.exists {
+            try destination.delete()
+        }
+        defer { try? destination.delete() }
+
+        let firstFiles = [
+            File(type: .contents("a"), path: "A.swift"),
+            File(type: .contents("b"), path: "B.swift"),
+        ]
+        try TemplateGenerator(
+            template: GenesisTemplate(name: "Keep", path: "", section: TemplateSection(files: firstFiles))
+        )
+        .generate(context: [:], interactive: false)
+        .writeFiles(path: destination, genesisVersion: "test")
+
+        try (destination + "A.swift").write("MY EDIT")
+        try (destination + "B.swift").write("ORPHAN EDIT")
+
+        let secondFiles = [File(type: .contents("a-new"), path: "A.swift")]
+        let result = try TemplateGenerator(
+            template: GenesisTemplate(name: "Keep", path: "", section: TemplateSection(files: secondFiles))
+        )
+        .generate(context: [:], interactive: false)
+        .writeFiles(path: destination, genesisVersion: "test", onConflict: .keep)
+
+        // Both files preserved as the user left them.
+        let aAfter: String = try (destination + "A.swift").read()
+        let bAfter: String = try (destination + "B.swift").read()
+        XCTAssertEqual(aAfter, "MY EDIT")
+        XCTAssertEqual(bAfter, "ORPHAN EDIT")
+
+        XCTAssertEqual(result.keptOrphans.count, 2)
+        XCTAssertTrue(result.modified.isEmpty)
+        XCTAssertTrue(result.removed.isEmpty)
+    }
+
+    /// New behavior in this release: top-level `.file` outputs (not just
+    /// `.copy`) treat user edits as conflicts. Previously `.file` silently
+    /// overwrote them — that asymmetry is gone.
+    func testTopLevelFileUserEditIsConflict() throws {
+        let destination = fixturePath + "top-level-conflict"
+        if destination.exists {
+            try destination.delete()
+        }
+        defer { try? destination.delete() }
+
+        // First gen.
+        try TemplateGenerator(
+            template: GenesisTemplate(
+                name: "TopLevelConflict",
+                path: "",
+                section: TemplateSection(files: [File(type: .contents("v1"), path: "data.txt")])
+            )
+        )
+        .generate(context: [:], interactive: false)
+        .writeFiles(path: destination, genesisVersion: "test")
+
+        // User edits.
+        try (destination + "data.txt").write("USER EDIT")
+
+        // Second gen with new template content.
+        let result = try TemplateGenerator(
+            template: GenesisTemplate(
+                name: "TopLevelConflict",
+                path: "",
+                section: TemplateSection(files: [File(type: .contents("v2"), path: "data.txt")])
+            )
+        )
+
+        // .error mode should throw.
+        do {
+            _ = try result
+                .generate(context: [:], interactive: false)
+                .writeFiles(path: destination, genesisVersion: "test", onConflict: .error)
+            XCTFail("expected ConflictsError")
+        } catch let error as ConflictsError {
+            XCTAssertEqual(error.conflicts.count, 1)
+            XCTAssertEqual(error.conflicts.first?.reason, .userEdit)
+        }
+        let unchanged: String = try (destination + "data.txt").read()
+        XCTAssertEqual(unchanged, "USER EDIT")
+    }
+
+    /// First-generation overlap with pre-existing user content is a `collision`,
+    /// not a `userEdit`. The two are reported distinctly so the user knows
+    /// whether the destination was previously generated or organically built.
+    func testFirstGenCollisionReportsCollisionReason() throws {
+        let destination = fixturePath + "first-gen-collision"
+        if destination.exists {
+            try destination.delete()
+        }
+        defer { try? destination.delete() }
+
+        try destination.mkpath()
+        try (destination + "shared.txt").write("user pre-existing")
+
+        let template = GenesisTemplate(
+            name: "FirstGenCollision",
+            path: "",
+            section: TemplateSection(files: [File(type: .contents("from template"), path: "shared.txt")])
+        )
+
+        do {
+            _ = try TemplateGenerator(template: template)
+                .generate(context: [:], interactive: false)
+                .writeFiles(path: destination, genesisVersion: "test", onConflict: .error)
+            XCTFail("expected ConflictsError")
+        } catch let error as ConflictsError {
+            XCTAssertEqual(error.conflicts.count, 1)
+            XCTAssertEqual(error.conflicts.first?.reason, .collision)
+            XCTAssertEqual(error.conflicts.first?.path.string, "shared.txt")
+        }
+    }
+
+    /// A diverged orphan (template removes a file the user has edited) reports
+    /// reason `.divergedOrphan` and is treated atomically with other conflicts.
+    func testDivergedOrphanReportsCorrectReason() throws {
+        let destination = fixturePath + "diverged-orphan-reason"
+        if destination.exists {
+            try destination.delete()
+        }
+        defer { try? destination.delete() }
+
+        try TemplateGenerator(
+            template: GenesisTemplate(
+                name: "DivergedOrphan",
+                path: "",
+                section: TemplateSection(files: [
+                    File(type: .contents("a"), path: "A.swift"),
+                    File(type: .contents("b"), path: "B.swift"),
+                ])
+            )
+        )
+        .generate(context: [:], interactive: false)
+        .writeFiles(path: destination, genesisVersion: "test")
+
+        try (destination + "B.swift").write("USER EDITED ORPHAN-TO-BE")
+
+        do {
+            _ = try TemplateGenerator(
+                template: GenesisTemplate(
+                    name: "DivergedOrphan",
+                    path: "",
+                    section: TemplateSection(files: [File(type: .contents("a"), path: "A.swift")])
+                )
+            )
+            .generate(context: [:], interactive: false)
+            .writeFiles(path: destination, genesisVersion: "test", onConflict: .error)
+            XCTFail("expected ConflictsError")
+        } catch let error as ConflictsError {
+            XCTAssertEqual(error.conflicts.count, 1)
+            XCTAssertEqual(error.conflicts.first?.reason, .divergedOrphan)
+        }
+
+        // Disk untouched.
+        let preserved: String = try (destination + "B.swift").read()
+        XCTAssertEqual(preserved, "USER EDITED ORPHAN-TO-BE")
+    }
+
+    /// Clean regenerations have nothing to conflict with — `.error` mode is a
+    /// no-op for them. Important guarantee for CI workflows: as long as
+    /// nobody hand-edits, regeneration "just works" in non-interactive mode.
+    func testCleanRegenerationDoesNotTriggerErrorMode() throws {
+        let destination = fixturePath + "clean-regen-error-mode"
+        if destination.exists {
+            try destination.delete()
+        }
+        defer { try? destination.delete() }
+
+        let files = [File(type: .contents("a"), path: "A.swift")]
+        let template = GenesisTemplate(name: "CleanRegen", path: "", section: TemplateSection(files: files))
+
+        try TemplateGenerator(template: template)
+            .generate(context: [:], interactive: false)
+            .writeFiles(path: destination, genesisVersion: "test")
+
+        // Re-run with .error — no edits = no conflicts = no throw.
+        let result = try TemplateGenerator(template: template)
+            .generate(context: [:], interactive: false)
+            .writeFiles(path: destination, genesisVersion: "test", onConflict: .error)
+        XCTAssertEqual(result.unchanged.count, 1)
+    }
+
+    /// `ConflictsError.description` should mention every conflicting path so
+    /// users can act on the message without re-running.
+    func testConflictsErrorDescriptionListsEveryPath() throws {
+        let conflicts = [
+            Conflict(path: "Sources/A.swift", reason: .userEdit),
+            Conflict(path: "README.md", reason: .collision),
+            Conflict(path: "old/B.swift", reason: .divergedOrphan),
+        ]
+        let error = ConflictsError(conflicts: conflicts)
+        let text = error.description
+        XCTAssertTrue(text.contains("Sources/A.swift"))
+        XCTAssertTrue(text.contains("README.md"))
+        XCTAssertTrue(text.contains("old/B.swift"))
+        XCTAssertTrue(text.contains("modified"))
+        XCTAssertTrue(text.contains("collision"))
+        XCTAssertTrue(text.contains("orphan"))
+        XCTAssertTrue(text.contains("--on-conflict"))
+    }
+
+    // MARK: - Atomicity / failure paths
 
     /// If `source.copy(tempPath)` fails, the destination tree must still be
     /// intact — unlike the old delete-then-copy order which left the user
