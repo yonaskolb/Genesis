@@ -426,4 +426,55 @@ public class MergeTests: XCTestCase {
         let manifest = try XCTUnwrap(Manifest.read(from: Manifest.path(in: destination, templateName: "Rename")))
         XCTAssertEqual(manifest.files.first?.origin, "Sources/{{ name }}/{{ name }}.swift <- contents")
     }
+
+    // MARK: - Plan (diff)
+
+    func planNamed(_ name: String, body: String = "let value = 1\n", onConflict: ConflictResolution = .merge) throws -> [PlannedChange] {
+        let files = [File(type: .contents("struct {{ name }} {}\n\(body)"), path: "Sources/{{ name }}/{{ name }}.swift")]
+        return try TemplateGenerator(template: GenesisTemplate(name: "Rename", path: "", section: TemplateSection(files: files)))
+            .generate(context: ["name": name], interactive: false)
+            .plan(path: destination, onConflict: onConflict, track: true)
+    }
+
+    func testPlanWritesNothing() throws {
+        try generateNamed("Foo")
+        try write("Sources/Foo/Foo.swift", "struct Foo {}\nlet value = 1\n// mine\n")
+        let before = try destination.recursiveChildren().filter { $0.isFile }.map { $0.string }.sorted()
+
+        let changes = try planNamed("Bar")
+
+        let after = try destination.recursiveChildren().filter { $0.isFile }.map { $0.string }.sorted()
+        XCTAssertEqual(before, after)
+        let change = try XCTUnwrap(changes.first)
+        XCTAssertEqual(change.state, .renamed)
+        XCTAssertEqual(change.previousPath?.string, "Sources/Foo/Foo.swift")
+        XCTAssertEqual(change.previousCurrent, Data("struct Foo {}\nlet value = 1\n// mine\n".utf8))
+        XCTAssertEqual(change.proposed, Data("struct Bar {}\nlet value = 1\n// mine\n".utf8))
+        XCTAssertEqual(change.base, Data("struct Foo {}\nlet value = 1\n".utf8))
+        XCTAssertEqual(change.templateOutput, Data("struct Bar {}\nlet value = 1\n".utf8))
+        XCTAssertTrue(change.changesDisk)
+    }
+
+    func testPlanMatchesWriteResult() throws {
+        try generate(["a.txt": "1\n", "b.txt": "b\n", "c.txt": "c\n"])
+        try write("a.txt", "2\n")
+
+        let section = TemplateSection(files: [File(type: .contents("3\n"), path: "a.txt"), File(type: .contents("b2\n"), path: "b.txt")])
+        let result = try TemplateGenerator(template: GenesisTemplate(name: "Merge", path: "", section: section))
+            .generate(context: [:], interactive: false)
+        let changes = try result.plan(path: destination, track: true)
+        let states = Dictionary(uniqueKeysWithValues: changes.map { ($0.path.string, $0.state) })
+        XCTAssertEqual(states, ["a.txt": .conflicted, "b.txt": .modified, "c.txt": .removed])
+        XCTAssertTrue(String(decoding: try XCTUnwrap(changes.first?.proposed), as: UTF8.self).contains("<<<<<<< yours"))
+
+        let written = try result.writeFiles(path: destination, genesisVersion: "test", track: true)
+        XCTAssertEqual(Dictionary(uniqueKeysWithValues: written.files.map { ($0.path.string, $0.state) }), states)
+    }
+
+    func testPlanWithNoChanges() throws {
+        try generateNamed("Foo")
+        let changes = try planNamed("Foo")
+        XCTAssertFalse(changes.contains { $0.changesDisk })
+        XCTAssertFalse(changes.contains { $0.templateChanged })
+    }
 }

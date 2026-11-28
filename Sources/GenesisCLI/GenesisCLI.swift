@@ -12,6 +12,7 @@ public class GenesisCLI {
         let generateCommand = GenerateCommand(stream: stream)
         cli = CLI(name: "genesis", version: GenesisCLI.version, description: "genesis templater", commands: [
             generateCommand,
+            DiffCommand(stream: stream),
         ])
 //        cli.router = SingleCommandRouter(command: generateCommand)
     }

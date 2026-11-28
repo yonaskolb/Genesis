@@ -257,10 +257,10 @@ public struct GenerationResult {
     }
 
     /// Writes the generated files to disk and updates the manifest, the
-    /// object store and the conflict report.
+    /// base mirror and the conflict report.
     ///
     /// Internally this runs in three phases — plan (read-only scan, including
-    /// 3-way merges against the object store), resolve (apply `onConflict`
+    /// 3-way merges against the base mirror; also exposed as `plan(...)`), resolve (apply `onConflict`
     /// policy to any remaining divergences), apply (perform writes and
     /// deletes). The split exists so `.error` mode can throw before any disk
     /// mutation, and so `.prompt` can ask all questions up front rather than
@@ -280,63 +280,9 @@ public struct GenerationResult {
         track: Bool? = nil
     ) throws -> WriteResult {
         let track = track ?? self.track
-        let previousManifest = track
-            ? try Manifest.read(from: Manifest.path(in: path, templateName: templateName))
-            : nil
-        // Flatten previous manifest entries into a path→hash dict for O(1)
-        // lookup during the per-file three-way compare.
-        let previousEntries: [String: String] = previousManifest
-            .map { Dictionary(uniqueKeysWithValues: $0.files.map { ($0.path, $0.hash) }) }
-            ?? [:]
-        let store = BaseStore(destination: path, templateName: templateName)
-        let planner = Planner(
-            root: path,
-            previousEntries: previousEntries,
-            store: store,
-            copiesRoot: ConflictReport.copiesDirectory(in: path, templateName: templateName),
-            mergeEnabled: onConflict != .overwrite
-        )
-
-        // Phase 1: plan — read-only walk that classifies every path into a
-        // PlanItem and records any conflicts. No disk writes here.
-        var plan = Plan()
-        for file in files {
-            let absPath = path + file.path
-            switch file.contents {
-                case .file(let contents):
-                    try planner.planContent(
-                        newData: Data(contents.utf8),
-                        writeOp: .writeString(contents),
-                        absPath: absPath,
-                        relPath: file.path.string,
-                        source: file.source,
-                        origin: file.origin,
-                        plan: &plan
-                    )
-                case .directory:
-                    plan.append(.init(
-                        absPath: absPath,
-                        relPath: file.path.string,
-                        op: .mkdir,
-                        resultState: absPath.exists ? .unchanged : .created
-                    ))
-                case .copy(let sourcePath):
-                    try planner.planCopy(
-                        source: sourcePath,
-                        destination: absPath,
-                        manifestPath: file.path,
-                        templateSource: file.source,
-                        origin: file.origin,
-                        plan: &plan
-                    )
-            }
-        }
-        if let previous = previousManifest {
-            if onConflict != .overwrite {
-                try planner.planRenames(previous: previous, plan: &plan)
-            }
-            try planner.planOrphans(previous: previous, plan: &plan)
-        }
+        let made = try makePlan(path: path, onConflict: onConflict, track: track)
+        var plan = made.0
+        let store = made.1
 
         // Phase 2: resolve conflicts. `.error` short-circuits before any
         // mutation; the destination is untouched on throw.
@@ -435,6 +381,120 @@ public struct GenerationResult {
         )
     }
 
+    /// Phase 1: a read-only walk that classifies every path into a PlanItem,
+    /// runs merges and records conflicts. Nothing is written.
+    fileprivate func makePlan(path: Path, onConflict: ConflictResolution, track: Bool) throws -> (Plan, BaseStore) {
+        let previousManifest = track
+            ? try Manifest.read(from: Manifest.path(in: path, templateName: templateName))
+            : nil
+        // Flatten previous manifest entries into a path→hash dict for O(1)
+        // lookup during the per-file three-way compare.
+        let previousEntries: [String: String] = previousManifest
+            .map { Dictionary(uniqueKeysWithValues: $0.files.map { ($0.path, $0.hash) }) }
+            ?? [:]
+        let store = BaseStore(destination: path, templateName: templateName)
+        let planner = Planner(
+            root: path,
+            previousEntries: previousEntries,
+            store: store,
+            copiesRoot: ConflictReport.copiesDirectory(in: path, templateName: templateName),
+            mergeEnabled: onConflict != .overwrite
+        )
+
+        var plan = Plan()
+        for file in files {
+            let absPath = path + file.path
+            switch file.contents {
+                case .file(let contents):
+                    try planner.planContent(
+                        newData: Data(contents.utf8),
+                        writeOp: .writeString(contents),
+                        absPath: absPath,
+                        relPath: file.path.string,
+                        source: file.source,
+                        origin: file.origin,
+                        plan: &plan
+                    )
+                case .directory:
+                    plan.append(.init(
+                        absPath: absPath,
+                        relPath: file.path.string,
+                        op: .mkdir,
+                        resultState: absPath.exists ? .unchanged : .created
+                    ))
+                case .copy(let sourcePath):
+                    try planner.planCopy(
+                        source: sourcePath,
+                        destination: absPath,
+                        manifestPath: file.path,
+                        templateSource: file.source,
+                        origin: file.origin,
+                        plan: &plan
+                    )
+            }
+        }
+        if let previous = previousManifest {
+            if onConflict != .overwrite {
+                try planner.planRenames(previous: previous, plan: &plan)
+            }
+            try planner.planOrphans(previous: previous, plan: &plan)
+        }
+
+        plan.previousEntries = previousEntries
+        return (plan, store)
+    }
+
+    /// What `writeFiles` would do, without writing anything: one entry per
+    /// file, with its current, proposed and base contents. Conflicts are
+    /// resolved as `onConflict` would, except `.prompt` and `.error`, which
+    /// are shown as `.merge` would write them (with conflict markers).
+    public func plan(
+        path: Path,
+        onConflict: ConflictResolution = .merge,
+        track: Bool? = nil
+    ) throws -> [PlannedChange] {
+        let track = track ?? self.track
+        let made = try makePlan(path: path, onConflict: onConflict, track: track)
+        var plan = made.0
+        let store = made.1
+        switch onConflict {
+            case .overwrite: resolveConflicts(plan: &plan) { _ in .overwrite }
+            case .keep: resolveConflicts(plan: &plan) { _ in .keep }
+            case .merge, .prompt, .error: resolveConflicts(plan: &plan) { _ in .merge }
+        }
+
+        func base(_ relPath: String) -> Data? {
+            return plan.previousEntries[relPath].flatMap { store.read(relPath, hash: $0) }
+        }
+
+        var changes: [PlannedChange] = []
+        for item in plan.items {
+            guard let state = item.resultState else { continue }
+            if case .mkdir = item.op { continue }
+            let current: Data? = item.absPath.isFile ? try? item.absPath.read() : nil
+            let proposed: Data?
+            switch item.op {
+                case .writeString(let string): proposed = Data(string.utf8)
+                case .copyFile(let source): proposed = try? source.read()
+                case .delete: proposed = nil
+                case .noop: proposed = state == .keptOrphan || state == .skipped || state == .unchanged ? current : nil
+                case .mkdir: continue
+            }
+            let previousPath = item.renamedFrom ?? item.keptPrevious
+            changes.append(PlannedChange(
+                path: Path(item.relPath),
+                state: state,
+                previousPath: item.renamedFrom.map { Path($0) },
+                current: current,
+                previousCurrent: previousPath.flatMap { try? (path + $0).read() },
+                proposed: proposed,
+                base: base(previousPath ?? item.relPath),
+                templateOutput: state == .removed || state == .keptOrphan ? nil : item.newData
+            ))
+        }
+        return changes.sorted { $0.path.string < $1.path.string }
+    }
+
     // MARK: - Plan model
 
     /// Internal plan structure. One entry per path the run touches; each
@@ -449,6 +509,8 @@ public struct GenerationResult {
         /// Text content of new template output, keyed by hash, used to
         /// update the base mirror after applying.
         var contents: [String: Data] = [:]
+        /// path → hash from the previous manifest.
+        var previousEntries: [String: String] = [:]
         /// Leftover `.<dirname>.genesis-tmp` staging paths from older versions
         /// or a crashed run, deleted in the apply phase.
         var staleTemps: [Path] = []
@@ -474,7 +536,7 @@ public struct GenerationResult {
         var reportCopies: [String: Data] = [:]
         /// Recorded in the manifest so later runs can match renames.
         var origin: String?
-        /// New template output, kept for `.created` items so a rename can merge it.
+        /// New template output (text only), for renames and `plan()`.
         var newData: Data?
         /// Set when this item is a rename: the old path, deleted after the
         /// new one is written.
@@ -590,6 +652,9 @@ public struct GenerationResult {
             defer {
                 if let index = plan.items.indices.last, plan.items[index].relPath == relPath {
                     plan.items[index].origin = origin
+                    if plan.items[index].newData == nil, BaseStore.isStorable(newData) {
+                        plan.items[index].newData = newData
+                    }
                 }
             }
             let newIsText = BaseStore.isStorable(newData)

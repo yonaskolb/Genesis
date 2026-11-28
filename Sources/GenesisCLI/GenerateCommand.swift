@@ -44,40 +44,12 @@ class GenerateCommand: Command {
         let destinationPath = self.destinationPath.value.flatMap { Path($0) }?.absolute() ?? Path()
 
         let template = try GenesisTemplate(path: templatePath)
-        let declaredOptionNames = Set(template.section.options.map { $0.name })
 
-        var context: GenesisKit.Context = [:]
-
-        // extract options from env — only those matching a declared option,
-        // to avoid leaking the full shell environment into the manifest.
-        for (key, value) in ProcessInfo.processInfo.environment where declaredOptionNames.contains(key) {
-            context[key] = value
-        }
-
-        // extract options from option path
-        if let optionPath = optionPath.value {
-            let path = Path(optionPath)
-            if !path.exists {
-                stream.out <<< "Option path \(optionPath) doesn't exist"
-                exit(1)
-            }
-            let string: String = try path.read()
-            guard let dictionary = try Yams.load(yaml: string) as? [String: Any] else {
-                stream.out <<< "Option path decoding failed"
-                exit(1)
-            }
-
-            for (key, value) in dictionary {
-                context[key] = value
-            }
-        }
-
-        // extract options from options argument
-        if let commandLineOptions = optionsArgument.value {
-            for (key, value) in try CommandLineOptionsParser.parse(commandLineOptions) {
-                context[key] = value
-            }
-        }
+        let context = try OptionLoader.context(
+            for: template,
+            optionPath: optionPath.value,
+            options: optionsArgument.value
+        )
 
         let generator = try TemplateGenerator(template: template)
         let result: GenerationResult
@@ -102,21 +74,7 @@ class GenerateCommand: Command {
         // merge. Merging never loses either side: overlapping changes become
         // conflict markers, and the command exits non-zero until they're
         // resolved.
-        let resolution: ConflictResolution
-        if let raw = onConflict.value {
-            switch raw.lowercased() {
-                case "merge": resolution = .merge
-                case "prompt": resolution = .prompt
-                case "overwrite": resolution = .overwrite
-                case "keep": resolution = .keep
-                case "error": resolution = .error
-                default:
-                    stream.error <<< "Unknown --on-conflict mode: \(raw). Expected one of: merge, prompt, overwrite, keep, error."
-                    exit(1)
-            }
-        } else {
-            resolution = .merge
-        }
+        let resolution = try OptionLoader.resolution(onConflict.value)
 
         let writeResult: WriteResult
         do {
@@ -124,7 +82,7 @@ class GenerateCommand: Command {
                 path: destinationPath,
                 genesisVersion: GenesisCLI.version,
                 onConflict: resolution,
-                track: track.value ? true : noTrack.value ? false : nil
+                track: OptionLoader.track(track: track.value, noTrack: noTrack.value)
             )
         } catch let error as ConflictsError {
             stream.error <<< error.description

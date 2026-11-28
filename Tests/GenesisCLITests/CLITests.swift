@@ -143,4 +143,40 @@ public class CLITests: XCTestCase {
         // Everything resolved, so the report is cleaned up.
         XCTAssertFalse((destination + ".genesis/conflicts/ResolverTest.json").exists)
     }
+
+    func testDiffExitCodesAndWritesNothing() throws {
+        let workDir = Path.temporary + "genesis-diff-test-\(UUID().uuidString)"
+        try workDir.mkpath()
+        defer { try? workDir.delete() }
+
+        let templatePath = workDir + "template.yml"
+        func writeTemplate(_ value: String) throws {
+            try templatePath.write("""
+            name: DiffTest
+            track: true
+            files:
+              - path: out.txt
+                contents: "\(value)"
+            """)
+        }
+        let destination = workDir + "out"
+        let cli = GenesisCLI()
+        let args = ["diff", templatePath.string, "--destination", destination.string, "-n"]
+
+        try writeTemplate("one")
+        XCTAssertEqual(cli.run(arguments: ["generate", templatePath.string, "--destination", destination.string, "-n"]), 0)
+        XCTAssertEqual(cli.run(arguments: args), 0)
+        XCTAssertEqual(cli.run(arguments: args + ["--template-only"]), 0)
+
+        try writeTemplate("two")
+        XCTAssertEqual(cli.run(arguments: args), 1)
+        XCTAssertEqual(cli.run(arguments: args + ["--stat"]), 1)
+        XCTAssertEqual(cli.run(arguments: args + ["--template-only"]), 1)
+        XCTAssertEqual(try (destination + "out.txt").read(), "one")
+
+        // A local edit with no template change isn't a template change.
+        try writeTemplate("one")
+        try (destination + "out.txt").write("local")
+        XCTAssertEqual(cli.run(arguments: args + ["--template-only"]), 0)
+    }
 }

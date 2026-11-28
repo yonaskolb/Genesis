@@ -104,6 +104,18 @@ Options:
   --verify                     Run the template's verify command after generation
 ```
 
+### Previewing a regeneration
+
+`genesis diff` takes the same arguments as `generate` and shows what generating would change, without writing anything:
+
+```sh
+genesis diff template.yml -d MyApp -p options.yml            # summary and diffs of your files
+genesis diff template.yml -d MyApp -p options.yml --stat     # summary only
+genesis diff template.yml -d MyApp -p options.yml --template-only  # only what the template's output changed
+```
+
+It exits with 1 when something would change, so `genesis diff -n --stat` can check in CI that a project is up to date with its template.
+
 ## Providing options
 Options will be passed to the template in the following order, merging along the way, with duplicate options overriding the previous ones.
 
