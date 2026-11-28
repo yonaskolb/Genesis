@@ -39,6 +39,12 @@ public class TemplateGenerator {
     }
 
     fileprivate func getOptionValue(_ option: Option, context: inout Context) throws {
+        if let include = option.include, try !evaluate(include, context: context) {
+            // excluded options are never asked and don't keep a passed value
+            context[option.name] = nil
+            return
+        }
+
         defer {
             switch option.type {
             case .array:
@@ -116,6 +122,11 @@ public class TemplateGenerator {
         //        }
     }
 
+    /// Evaluates an `include` expression: a Stencil `if` condition without the braces.
+    func evaluate(_ condition: String, context: Context) throws -> Bool {
+        try replaceString("{% if \(condition) %}true{% endif %}", context: context) == "true"
+    }
+
     func replaceString(_ string: String, context: Context) throws -> String {
         if string.contains("{") {
             return try environment.renderTemplate(string: string, context: context)
@@ -133,12 +144,8 @@ public class TemplateGenerator {
 
         func generateFile(_ file: File, context: Context) throws {
 
-            if let include = file.include {
-                let expression = "{% if \(include) %}true{% endif %}"
-                let parsedIf = try replaceString(expression, context: context)
-                if parsedIf == "" {
-                    return
-                }
+            if let include = file.include, try !evaluate(include, context: context) {
+                return
             }
             let replacedPath = try replaceString(file.path, context: context)
             let contents: GeneratedFile.Contents

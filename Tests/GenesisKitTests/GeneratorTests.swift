@@ -82,6 +82,39 @@ public class GeneratorTests: XCTestCase {
         try expectGeneration(options: options, files: files, context: context, expectedFiles: expectedFiles)
     }
 
+    func testOptionInclude() throws {
+        let options = [
+            Option(name: "include_tests", type: .boolean),
+            Option(name: "test_framework", type: .choice, required: true, choices: ["XCTest", "SwiftTesting"], include: "include_tests"),
+        ]
+        // excluded: not asked, not required, and a passed value is dropped
+        try expectGeneration(
+            options: options,
+            context: ["include_tests": false, "test_framework": "XCTest"],
+            expectedContext: ["include_tests": false]
+        )
+        // included: asked as normal
+        try expectGeneration(
+            options: options,
+            context: ["include_tests": true],
+            expectedContext: ["include_tests": true, "test_framework": "SwiftTesting"],
+            inputs: ["2"]
+        )
+    }
+
+    func testOptionIncludeSkipsQuestion() throws {
+        let options = [
+            Option(name: "include_tests", type: .boolean, question: "Tests?"),
+            Option(name: "test_framework", question: "Framework?", include: "include_tests"),
+        ]
+        try expectGeneration(
+            options: options,
+            expectedContext: ["include_tests": false],
+            expectedAnswers: [Answer(question: "Tests?", answer: Optional(false) as Any)],
+            inputs: ["n"]
+        )
+    }
+
     func testAskForOption() throws {
         let options = [Option(name: "name", required: true)]
         let files = [File(type: .contents("name: {{ name }}"), path: "{{ name }}.swift")]

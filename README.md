@@ -171,6 +171,7 @@ Options are structured input for the `Stencil` templates. They serve as document
 	- `choice` a string from a list of choices. Requires `choices` to be defined
 	- `array` an array of other options. If child `options` are defined, if will be an array of options, otherwise it will split a string by command, removing any whitespace between
 - **options**: An array of child options. Used if the `array` type contains objects
+- **include**: Whether the option is asked at all, based on earlier options. This is a Stencil if tag without the braces, like a file's `include`. For example `include: include_tests` only asks the option when `include_tests` is true. An excluded option isn't asked, isn't required, and has no value, even if one was passed in
  
 #### Files
 
