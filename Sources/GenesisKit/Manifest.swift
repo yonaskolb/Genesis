@@ -13,6 +13,15 @@ public struct Manifest {
     public struct FileEntry: Codable, Comparable {
         public var path: String
         public var hash: String
+        /// Which template entry produced the file (see `GeneratedFile.origin`),
+        /// used to match renames. Absent in older manifests.
+        public var origin: String?
+
+        public init(path: String, hash: String, origin: String? = nil) {
+            self.path = path
+            self.hash = hash
+            self.origin = origin
+        }
 
         public static func < (lhs: FileEntry, rhs: FileEntry) -> Bool {
             return lhs.path < rhs.path

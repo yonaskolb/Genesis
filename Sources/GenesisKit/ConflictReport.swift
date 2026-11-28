@@ -27,6 +27,9 @@ public struct ConflictReport {
         }
 
         public var path: String
+        /// Set when the template moved this file from another path; local
+        /// edits from that path were merged in here and it was deleted.
+        public var previousPath: String?
         public var reason: Conflict.Reason
         public var status: Status
         /// Template file that produced this path, relative to the template's
@@ -56,6 +59,17 @@ public struct ConflictReport {
             self.base = base
             self.ours = ours
             self.theirs = theirs
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case path
+            case previousPath = "previous_path"
+            case reason
+            case status
+            case source
+            case base
+            case ours
+            case theirs
         }
 
         var copyPaths: [String] {
@@ -164,6 +178,8 @@ public struct ConflictReport {
         - base, ours, theirs: full copies of the previous generated output, the local \
         version before merging, and the new template output.
         - source: the template file that produced it, relative to the template directory.
+        - previous_path: set when the template moved the file (an option it depends on changed). \
+        ours is the local version from the old path, which has been deleted.
         """)
         if let templatePath = templatePath {
             lines.append("The template is at \(templatePath). Read the source templates to understand what changed and why.")
@@ -179,6 +195,9 @@ public struct ConflictReport {
         """)
         for entry in conflicts {
             var line = "- \(entry.path) (\(entry.reason.reportName), \(entry.status.rawValue))"
+            if let previousPath = entry.previousPath {
+                line += " moved from \(previousPath)"
+            }
             if let source = entry.source {
                 line += " from \(source)"
             }

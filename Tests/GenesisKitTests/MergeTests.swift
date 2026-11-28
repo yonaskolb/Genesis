@@ -334,4 +334,96 @@ public class MergeTests: XCTestCase {
         XCTAssertTrue(tracked.section.track)
         XCTAssertFalse(untracked.section.track)
     }
+
+    // MARK: - Renames
+
+    @discardableResult
+    func generateNamed(
+        _ name: String,
+        body: String = "let value = 1\n",
+        extra: [File] = [],
+        onConflict: ConflictResolution = .merge
+    ) throws -> WriteResult {
+        let files = [File(type: .contents("struct {{ name }} {}\n\(body)"), path: "Sources/{{ name }}/{{ name }}.swift")] + extra
+        return try TemplateGenerator(template: GenesisTemplate(name: "Rename", path: "", section: TemplateSection(files: files)))
+            .generate(context: ["name": name], interactive: false)
+            .writeFiles(path: destination, genesisVersion: "test", onConflict: onConflict, track: true)
+    }
+
+    func testUneditedRenamedFileIsMoved() throws {
+        try generateNamed("Foo")
+        let result = try generateNamed("Bar")
+
+        XCTAssertEqual(try read("Sources/Bar/Bar.swift"), "struct Bar {}\nlet value = 1\n")
+        XCTAssertFalse((destination + "Sources/Foo").exists)
+        XCTAssertEqual(result.renamed.map(\.path.string), ["Sources/Bar/Bar.swift"])
+        XCTAssertEqual(result.renamed.first?.previousPath?.string, "Sources/Foo/Foo.swift")
+        XCTAssertTrue(result.created.isEmpty)
+        XCTAssertTrue(result.removed.isEmpty)
+        XCTAssertTrue(result.changedDescription().contains("Sources/Foo/Foo.swift → Sources/Bar/Bar.swift"))
+    }
+
+    func testEditsFollowRenamedFile() throws {
+        try generateNamed("Foo")
+        try write("Sources/Foo/Foo.swift", "struct Foo {}\nlet value = 1\n// my note\n")
+
+        let result = try generateNamed("Bar", onConflict: .error)
+
+        XCTAssertEqual(try read("Sources/Bar/Bar.swift"), "struct Bar {}\nlet value = 1\n// my note\n")
+        XCTAssertFalse((destination + "Sources/Foo/Foo.swift").exists)
+        XCTAssertEqual(result.renamed.map(\.path.string), ["Sources/Bar/Bar.swift"])
+        XCTAssertNil(result.conflictReport)
+        // The base mirror follows too.
+        XCTAssertEqual(try baseFiles("Rename"), ["Sources/Bar/Bar.swift"])
+    }
+
+    func testConflictingRenameWritesMarkersAtNewPath() throws {
+        try generateNamed("Foo")
+        try write("Sources/Foo/Foo.swift", "struct Foo { var mine = 0 }\nlet value = 1\n")
+
+        let result = try generateNamed("Bar")
+
+        let merged = try read("Sources/Bar/Bar.swift")
+        XCTAssertTrue(merged.contains("<<<<<<< yours\nstruct Foo { var mine = 0 }\n"))
+        XCTAssertTrue(merged.contains("=======\nstruct Bar {}\n>>>>>>> template"))
+        XCTAssertFalse((destination + "Sources/Foo/Foo.swift").exists)
+        let entry = try XCTUnwrap(result.conflictReport?.conflicts.first)
+        XCTAssertEqual(entry.path, "Sources/Bar/Bar.swift")
+        XCTAssertEqual(entry.previousPath, "Sources/Foo/Foo.swift")
+        XCTAssertEqual(try read(XCTUnwrap(entry.ours)), "struct Foo { var mine = 0 }\nlet value = 1\n")
+    }
+
+    func testKeepingConflictingRenameLeavesOldFile() throws {
+        try generateNamed("Foo")
+        try write("Sources/Foo/Foo.swift", "struct Foo { var mine = 0 }\nlet value = 1\n")
+
+        let result = try generateNamed("Bar", onConflict: .keep)
+
+        XCTAssertEqual(try read("Sources/Foo/Foo.swift"), "struct Foo { var mine = 0 }\nlet value = 1\n")
+        XCTAssertEqual(try read("Sources/Bar/Bar.swift"), "struct Bar {}\nlet value = 1\n")
+        XCTAssertEqual(result.created.map(\.path.string), ["Sources/Bar/Bar.swift"])
+        XCTAssertEqual(result.keptOrphans.map(\.path.string), ["Sources/Foo/Foo.swift"])
+    }
+
+    func testAmbiguousRenameFallsBackToCreateAndOrphan() throws {
+        // Two files from one entry via an array context: no unambiguous pairing.
+        func generateMany(_ names: [String]) throws -> WriteResult {
+            let file = File(type: .contents("struct {{ name }} {}\n"), path: "{{ name }}.swift", context: "items")
+            return try TemplateGenerator(template: GenesisTemplate(name: "Many", path: "", section: TemplateSection(files: [file])))
+                .generate(context: ["items": names.map { ["name": $0] }], interactive: false)
+                .writeFiles(path: destination, genesisVersion: "test", track: true)
+        }
+        _ = try generateMany(["A", "B"])
+        let result = try generateMany(["C", "D"])
+
+        XCTAssertTrue(result.renamed.isEmpty)
+        XCTAssertEqual(result.created.count, 2)
+        XCTAssertEqual(result.removed.count, 2)
+    }
+
+    func testManifestRecordsOrigin() throws {
+        try generateNamed("Foo")
+        let manifest = try XCTUnwrap(Manifest.read(from: Manifest.path(in: destination, templateName: "Rename")))
+        XCTAssertEqual(manifest.files.first?.origin, "Sources/{{ name }}/{{ name }}.swift <- contents")
+    }
 }

@@ -157,7 +157,10 @@ public class TemplateGenerator {
                     contents = .copy(templateDirectory + path)
                     source = path
             }
-            let generatedFile = GeneratedFile(path: Path(replacedPath), contents: contents, source: source)
+            // The unrendered path plus its source stays the same when an
+            // option changes the rendered path, which is how renames are found.
+            let origin = file.type == .directory ? nil : "\(file.path) <- \(source ?? "contents")"
+            let generatedFile = GeneratedFile(path: Path(replacedPath), contents: contents, source: source, origin: origin)
             generatedFiles.append(generatedFile)
         }
 
@@ -279,6 +282,7 @@ public struct GenerationResult {
                         absPath: absPath,
                         relPath: file.path.string,
                         source: file.source,
+                        origin: file.origin,
                         plan: &plan
                     )
                 case .directory:
@@ -294,11 +298,15 @@ public struct GenerationResult {
                         destination: absPath,
                         manifestPath: file.path,
                         templateSource: file.source,
+                        origin: file.origin,
                         plan: &plan
                     )
             }
         }
         if let previous = previousManifest {
+            if onConflict != .overwrite {
+                try planner.planRenames(previous: previous, plan: &plan)
+            }
             try planner.planOrphans(previous: previous, plan: &plan)
         }
 
@@ -436,6 +444,15 @@ public struct GenerationResult {
         /// base/ours/theirs copies for the report, keyed by path relative to
         /// the destination.
         var reportCopies: [String: Data] = [:]
+        /// Recorded in the manifest so later runs can match renames.
+        var origin: String?
+        /// New template output, kept for `.created` items so a rename can merge it.
+        var newData: Data?
+        /// Set when this item is a rename: the old path, deleted after the
+        /// new one is written.
+        var renamedFrom: String?
+        /// For a rename resolved as "keep": the old path left in place.
+        var keptPrevious: String?
 
         enum Op {
             case writeString(String)
@@ -450,6 +467,10 @@ public struct GenerationResult {
             resultState = outcome.state
             manifestHash = outcome.manifestHash
             pruneParentsAfterDelete = outcome.pruneParents
+            if let rename = outcome.rename {
+                renamedFrom = rename.deletesPrevious ? rename.previous : nil
+                keptPrevious = rename.deletesPrevious ? nil : rename.previous
+            }
         }
     }
 
@@ -459,6 +480,8 @@ public struct GenerationResult {
         var state: FileResult.State
         var manifestHash: String?
         var pruneParents: Bool = false
+        /// For conflicted renames: whether this outcome deletes the old path.
+        var rename: (previous: String, deletesPrevious: Bool)?
     }
 
     fileprivate enum Choice {
@@ -532,9 +555,15 @@ public struct GenerationResult {
             absPath: Path,
             relPath: String,
             source: String?,
+            origin: String?,
             plan: inout Plan
         ) throws {
             let newHash = Hasher.sha256(newData)
+            defer {
+                if let index = plan.items.indices.last, plan.items[index].relPath == relPath {
+                    plan.items[index].origin = origin
+                }
+            }
             let newIsText = BaseStore.isStorable(newData)
             if newIsText {
                 plan.contents[newHash] = newData
@@ -546,7 +575,8 @@ public struct GenerationResult {
                     relPath: relPath,
                     op: writeOp,
                     resultState: .created,
-                    manifestHash: newHash
+                    manifestHash: newHash,
+                    newData: newIsText ? newData : nil
                 ))
                 return
             }
@@ -625,7 +655,7 @@ public struct GenerationResult {
                 op: keep.op,
                 resultState: keep.state,
                 manifestHash: keep.manifestHash,
-                pendingConflict: .init(
+                pendingConflict: PendingConflict(
                     conflict: Conflict(path: Path(relPath), reason: reason),
                     overwrite: Outcome(op: writeOp, state: .modified, manifestHash: newHash),
                     keep: keep,
@@ -652,6 +682,7 @@ public struct GenerationResult {
             destination: Path,
             manifestPath: Path,
             templateSource: String?,
+            origin: String?,
             plan: inout Plan
         ) throws {
             if source.isFile {
@@ -660,6 +691,7 @@ public struct GenerationResult {
                     destination: destination,
                     relPath: manifestPath.string,
                     templateSource: templateSource,
+                    origin: origin,
                     plan: &plan
                 )
                 return
@@ -688,6 +720,7 @@ public struct GenerationResult {
                     destination: destChild,
                     relPath: try relativePath(of: destChild, to: root),
                     templateSource: templateSource.map { $0 + "/" + relativeToSource },
+                    origin: origin.map { $0 + "/" + relativeToSource },
                     plan: &plan
                 )
             }
@@ -710,6 +743,7 @@ public struct GenerationResult {
             destination: Path,
             relPath: String,
             templateSource: String?,
+            origin: String?,
             plan: inout Plan
         ) throws {
             let data: Data = try source.read()
@@ -719,8 +753,94 @@ public struct GenerationResult {
                 absPath: destination,
                 relPath: relPath,
                 source: templateSource,
+                origin: origin,
                 plan: &plan
             )
+        }
+
+        /// Matches files a template entry produced last time at one path and
+        /// now produces at another (an option it's rendered from changed), so
+        /// local edits follow the file instead of being stranded in an orphan.
+        ///
+        /// Only unambiguous pairs are matched: exactly one old path that's no
+        /// longer generated and exactly one newly created path share an
+        /// origin. Anything else falls through to the normal created + orphan
+        /// handling.
+        func planRenames(previous: Manifest, plan: inout Plan) throws {
+            let oldByOrigin = Dictionary(
+                grouping: previous.files.filter { $0.origin != nil && !plan.handledPaths.contains($0.path) },
+                by: { $0.origin! }
+            )
+            let createdByOrigin = Dictionary(
+                grouping: plan.items.indices.filter {
+                    plan.items[$0].resultState == .created && plan.items[$0].origin != nil && plan.items[$0].pendingConflict == nil
+                },
+                by: { plan.items[$0].origin! }
+            )
+
+            for (origin, indices) in createdByOrigin where indices.count == 1 {
+                guard let olds = oldByOrigin[origin], olds.count == 1 else { continue }
+                let old = olds[0]
+                let oldAbsPath = root + old.path
+                guard oldAbsPath.isFile else { continue }
+                let index = indices[0]
+                let item = plan.items[index]
+                let diskData: Data = (try? oldAbsPath.read()) ?? Data()
+
+                if Hasher.sha256(diskData) == old.hash {
+                    // Not edited: write the new path, delete the old one.
+                    plan.items[index].resultState = .renamed
+                    plan.items[index].renamedFrom = old.path
+                    plan.handledPaths.insert(old.path)
+                    continue
+                }
+
+                // Edited: merge the user's changes into the renamed file.
+                guard let newData = item.newData,
+                      BaseStore.isStorable(diskData),
+                      let ours = String(data: diskData, encoding: .utf8),
+                      let theirs = String(data: newData, encoding: .utf8)
+                else { continue }
+                plan.handledPaths.insert(old.path)
+                let baseData = store.read(old.path, hash: old.hash)
+                let base = baseData.flatMap { String(data: $0, encoding: .utf8) }
+
+                switch TextMerge.merge(ours: ours, base: base, theirs: theirs) {
+                    case .clean(let merged):
+                        plan.items[index].op = .writeString(merged)
+                        plan.items[index].resultState = .renamed
+                        plan.items[index].renamedFrom = old.path
+                    case .conflicted(let text):
+                        let newHash = item.manifestHash
+                        let keep = Outcome(
+                            op: item.op,
+                            state: .created,
+                            manifestHash: newHash,
+                            rename: (old.path, false)
+                        )
+                        let copies = self.copies(relPath: item.relPath, base: baseData, ours: diskData, theirs: newData)
+                        var entry = ConflictReport.Entry(
+                            path: item.relPath,
+                            reason: .userEdit,
+                            status: .conflictMarkers,
+                            source: nil,
+                            base: copies.paths.base,
+                            ours: copies.paths.ours,
+                            theirs: copies.paths.theirs
+                        )
+                        entry.previousPath = old.path
+                        plan.items[index].apply(keep)
+                        plan.items[index].pendingConflict = PendingConflict(
+                            conflict: Conflict(path: Path(item.relPath), reason: .userEdit),
+                            overwrite: Outcome(op: item.op, state: .renamed, manifestHash: newHash, rename: (old.path, true)),
+                            keep: keep,
+                            markers: Outcome(op: .writeString(text), state: .conflicted, manifestHash: newHash, rename: (old.path, true)),
+                            reportEntry: entry,
+                            reportCopies: copies.files,
+                            prompt: "\(old.path) was moved to \(item.relPath) by the template, and you've edited it."
+                        )
+                }
+            }
         }
 
         func planOrphans(previous: Manifest, plan: inout Plan) throws {
@@ -825,11 +945,25 @@ public struct GenerationResult {
             case .noop:
                 break
         }
+        if let previous = item.renamedFrom {
+            let previousPath = root + previous
+            if previousPath.exists {
+                try previousPath.delete()
+                pruneEmptyParents(of: previousPath, stopAt: root)
+            }
+        }
         if let state = item.resultState {
-            fileResults.append(FileResult(path: Path(item.relPath), state: state))
+            fileResults.append(FileResult(
+                path: Path(item.relPath),
+                state: state,
+                previousPath: item.renamedFrom.map { Path($0) }
+            ))
+        }
+        if let kept = item.keptPrevious {
+            fileResults.append(FileResult(path: Path(kept), state: .keptOrphan))
         }
         if let hash = item.manifestHash {
-            entries.append(Manifest.FileEntry(path: item.relPath, hash: hash))
+            entries.append(Manifest.FileEntry(path: item.relPath, hash: hash, origin: item.origin))
         }
     }
 
@@ -895,6 +1029,10 @@ public struct GeneratedFile: Equatable, CustomStringConvertible {
     /// the template's directory. Nil for inline `contents:` and directories.
     /// Not part of equality.
     public let source: String?
+    /// Identifies which template entry produced this file regardless of the
+    /// options used: its unrendered `path` and source. Recorded in the
+    /// manifest to match renamed files. Not part of equality.
+    public let origin: String?
 
     public enum Contents: Equatable {
         case file(String)
@@ -902,10 +1040,11 @@ public struct GeneratedFile: Equatable, CustomStringConvertible {
         case copy(Path)
     }
 
-    public init(path: Path, contents: Contents, source: String? = nil) {
+    public init(path: Path, contents: Contents, source: String? = nil, origin: String? = nil) {
         self.path = path
         self.contents = contents
         self.source = source
+        self.origin = origin
     }
 
     public static func == (lhs: GeneratedFile, rhs: GeneratedFile) -> Bool {

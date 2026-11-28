@@ -4,10 +4,13 @@ import PathKit
 public struct FileResult: Equatable {
     public let path: Path
     public let state: State
+    /// For `.renamed` (and renamed `.conflicted`) files: where the file was before.
+    public let previousPath: Path?
 
-    public init(path: Path, state: State) {
+    public init(path: Path, state: State, previousPath: Path? = nil) {
         self.path = path
         self.state = state
+        self.previousPath = previousPath
     }
 
     public enum State: String, CaseIterable, Equatable {
@@ -15,6 +18,10 @@ public struct FileResult: Equatable {
         case modified
         case unchanged
         case removed
+        /// The template now generates this file at a new path (an option it
+        /// depends on changed). Any local edits were merged in and the old
+        /// path was deleted.
+        case renamed
         /// Both the template and the user changed the file; the changes
         /// merged cleanly.
         case merged
@@ -32,6 +39,7 @@ public struct WriteResult {
     public let modified: [FileResult]
     public let unchanged: [FileResult]
     public let removed: [FileResult]
+    public let renamed: [FileResult]
     public let merged: [FileResult]
     public let conflicted: [FileResult]
     public let skipped: [FileResult]
@@ -49,6 +57,7 @@ public struct WriteResult {
         self.modified = files.filter { $0.state == .modified }
         self.unchanged = files.filter { $0.state == .unchanged }
         self.removed = files.filter { $0.state == .removed }
+        self.renamed = files.filter { $0.state == .renamed }
         self.merged = files.filter { $0.state == .merged }
         self.conflicted = files.filter { $0.state == .conflicted }
         self.skipped = files.filter { $0.state == .skipped }
@@ -65,6 +74,7 @@ public struct WriteResult {
             ("modified", modified.count),
             ("unchanged", unchanged.count),
             ("removed", removed.count),
+            ("renamed", renamed.count),
             ("merged", merged.count),
             ("conflicted", conflicted.count),
             ("kept local", skipped.count),
@@ -86,6 +96,11 @@ public struct WriteResult {
         }
         if !removed.isEmpty {
             sections.append("Removed:\n  " + removed.map { $0.path.string }.joined(separator: "\n  "))
+        }
+        if !renamed.isEmpty {
+            sections.append("Renamed:\n  " + renamed.map { result in
+                result.previousPath.map { "\($0.string) → \(result.path.string)" } ?? result.path.string
+            }.joined(separator: "\n  "))
         }
         if !merged.isEmpty {
             sections.append("Merged with local changes:\n  " + merged.map { $0.path.string }.joined(separator: "\n  "))

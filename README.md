@@ -196,6 +196,7 @@ On regeneration each file is handled like this:
 - Only the template changed it: it's updated.
 - Only you changed it: your version is kept.
 - Both changed it: your changes and the template's are merged with `git merge-file`. If they touch the same lines, the file gets git-style conflict markers (`<<<<<<< yours`, `||||||| base`, `=======`, `>>>>>>> template`).
+- The template now generates it at a different path, because an option in its path changed (e.g. renaming the project): it's moved to the new path, with your edits merged in.
 - The template no longer generates it: it's deleted, unless you've edited it, in which case it's kept.
 
 Anything left to resolve is listed in `.genesis/conflicts/{template}.json`, with the base, your version, the new template output, and the template file each came from. The command exits with an error until the conflict markers are resolved.
