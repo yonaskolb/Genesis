@@ -188,7 +188,8 @@ Templates that scaffold a whole project can set `track: true` at the top level (
 Templates that generate one of many components into a project should leave tracking off (the default, or `--no-track`). Each run just writes its files and leaves other components alone. Existing files that differ are still never overwritten silently: they're handled as conflicts as described below.
 
 - `.genesis/manifests/{template}.json` lists each generated file and its hash, plus the options used.
-- `.genesis/objects/` stores the contents of each generated text file, named by that hash. This is the base for a 3-way merge.
+- `.genesis/base/{template}/` mirrors the plain template output for each generated text file. This is the base for a 3-way merge, and its diff in a PR shows exactly how the template's output changed.
+- `.genesis/.gitignore` ignores `.genesis/conflicts/`, which only exists until conflicts are resolved.
 
 On regeneration each file is handled like this:
 

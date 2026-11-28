@@ -236,10 +236,10 @@ public struct GenerationResult {
     /// mid-write.
     ///
     /// - Parameter track: whether to record this generation in `.genesis/`
-    ///   (manifest + object store) so later runs can merge and prune. Nil uses
+    ///   (manifest + base mirror) so later runs can merge and prune. Nil uses
     ///   the template's `track` setting. Untracked runs ignore any existing
     ///   manifest, never prune, and treat existing differing files as
-    ///   collisions; only a conflict report (and the objects it refers to) is
+    ///   collisions; only a conflict report (and its base/ours/theirs copies) is
     ///   written, and only when there are conflicts.
     @discardableResult
     public func writeFiles(
@@ -257,11 +257,12 @@ public struct GenerationResult {
         let previousEntries: [String: String] = previousManifest
             .map { Dictionary(uniqueKeysWithValues: $0.files.map { ($0.path, $0.hash) }) }
             ?? [:]
-        let store = ObjectStore(destination: path)
+        let store = BaseStore(destination: path, templateName: templateName)
         let planner = Planner(
             root: path,
             previousEntries: previousEntries,
             store: store,
+            copiesRoot: ConflictReport.copiesDirectory(in: path, templateName: templateName),
             mergeEnabled: onConflict != .overwrite
         )
 
@@ -340,15 +341,6 @@ public struct GenerationResult {
             try staleTemp.delete()
         }
         let reportEntries = plan.items.compactMap { $0.reportEntry }
-        var objectsToWrite = plan.objects
-        if !track {
-            // Untracked: only keep the versions the conflict report points at.
-            let referenced = Set(reportEntries.flatMap { $0.objectPaths }.compactMap(ObjectStore.hash(fromPath:)))
-            objectsToWrite = objectsToWrite.filter { referenced.contains($0.key) }
-        }
-        for (hash, data) in objectsToWrite {
-            try store.write(data, hash: hash)
-        }
         var fileResults: [FileResult] = []
         var entries: [Manifest.FileEntry] = []
         for item in plan.items {
@@ -363,15 +355,30 @@ public struct GenerationResult {
         if track {
             let manifest = Manifest(genesisVersion: genesisVersion, options: context, files: entries)
             try manifest.write(to: Manifest.path(in: path, templateName: templateName))
+            try store.sync(entries: manifest.files, contents: plan.contents)
+            try GenesisDirectory.writeGitignore(in: path)
         }
 
+        // The report and its copies are rebuilt from scratch every run.
         let reportPath = ConflictReport.path(in: path, templateName: templateName)
+        let copiesRoot = ConflictReport.copiesDirectory(in: path, templateName: templateName)
+        if copiesRoot.exists {
+            try copiesRoot.delete()
+        }
         var report: ConflictReport?
         if reportEntries.isEmpty {
             if reportPath.exists {
                 try reportPath.delete()
             }
         } else {
+            for item in plan.items where item.reportEntry != nil {
+                for (copyPath, data) in item.reportCopies {
+                    let absCopyPath = path + copyPath
+                    try absCopyPath.parent().mkpath()
+                    try absCopyPath.write(data)
+                }
+            }
+            try GenesisDirectory.writeGitignore(in: path)
             let newReport = ConflictReport(
                 template: templateName,
                 templatePath: templatePath?.absolute().string,
@@ -383,7 +390,7 @@ public struct GenerationResult {
             report = newReport
         }
 
-        try ObjectStore.prune(destination: path)
+        try GenesisDirectory.cleanUp(in: path)
 
         return WriteResult(
             files: fileResults,
@@ -403,8 +410,9 @@ public struct GenerationResult {
         /// paths the copy-walk already accounted for (the orphan pass would
         /// otherwise double-count a user-edited file inside a copy dir).
         var handledPaths: Set<String> = []
-        /// Contents to add to the object store, keyed by hash.
-        var objects: [String: Data] = [:]
+        /// Text content of new template output, keyed by hash, used to
+        /// update the base mirror after applying.
+        var contents: [String: Data] = [:]
         /// Leftover `.<dirname>.genesis-tmp` staging paths from older versions
         /// or a crashed run, deleted in the apply phase.
         var staleTemps: [Path] = []
@@ -425,6 +433,9 @@ public struct GenerationResult {
         var pendingConflict: PendingConflict?
         /// Set when the resolved conflict is left for a resolver.
         var reportEntry: ConflictReport.Entry?
+        /// base/ours/theirs copies for the report, keyed by path relative to
+        /// the destination.
+        var reportCopies: [String: Data] = [:]
 
         enum Op {
             case writeString(String)
@@ -471,6 +482,7 @@ public struct GenerationResult {
         let markers: Outcome?
         /// Recorded in the conflict report when resolved by merging.
         let reportEntry: ConflictReport.Entry
+        let reportCopies: [String: Data]
         /// Question shown to the user in `.prompt` mode.
         let prompt: String
     }
@@ -480,11 +492,28 @@ public struct GenerationResult {
     fileprivate struct Planner {
         let root: Path
         let previousEntries: [String: String]
-        let store: ObjectStore
+        let store: BaseStore
+        let copiesRoot: Path
         let mergeEnabled: Bool
 
-        private func objectPath(_ hash: String) -> String {
-            return (try? relativePath(of: store.path(for: hash), to: root)) ?? store.path(for: hash).string
+        /// Builds the report's base/ours/theirs references and the copies to
+        /// write for them, at `.genesis/conflicts/{template}/{kind}/<path>`.
+        private func copies(
+            relPath: String,
+            base: Data?,
+            ours: Data?,
+            theirs: Data?
+        ) -> (paths: (base: String?, ours: String?, theirs: String?), files: [String: Data]) {
+            var files: [String: Data] = [:]
+            func add(_ kind: String, _ data: Data?) -> String? {
+                guard let data = data, BaseStore.isStorable(data) else { return nil }
+                let copyPath = copiesRoot + kind + relPath
+                let rel = (try? relativePath(of: copyPath, to: root)) ?? copyPath.string
+                files[rel] = data
+                return rel
+            }
+            let paths = (add("base", base), add("ours", ours), add("theirs", theirs))
+            return (paths, files)
         }
 
         /// Plans a write of generated content (inline, rendered, or copied).
@@ -506,9 +535,9 @@ public struct GenerationResult {
             plan: inout Plan
         ) throws {
             let newHash = Hasher.sha256(newData)
-            let newIsText = ObjectStore.isStorable(newData)
+            let newIsText = BaseStore.isStorable(newData)
             if newIsText {
-                plan.objects[newHash] = newData
+                plan.contents[newHash] = newData
             }
 
             guard absPath.exists else {
@@ -564,11 +593,8 @@ public struct GenerationResult {
 
             // Both sides changed (or the file was never generated).
             let reason: Conflict.Reason = previousHash != nil ? .userEdit : .collision
-            let diskIsText = ObjectStore.isStorable(diskData)
-            if diskIsText {
-                plan.objects[diskHash] = diskData
-            }
-            let baseData = previousHash.flatMap { store.read($0) }
+            let diskIsText = BaseStore.isStorable(diskData)
+            let baseData = previousHash.flatMap { store.read(relPath, hash: $0) }
 
             var markers: Outcome?
             if mergeEnabled,
@@ -592,6 +618,7 @@ public struct GenerationResult {
             }
 
             let keep = Outcome(op: .noop, state: .skipped, manifestHash: previousHash)
+            let copies = self.copies(relPath: relPath, base: baseData, ours: diskData, theirs: newData)
             plan.append(.init(
                 absPath: absPath,
                 relPath: relPath,
@@ -608,10 +635,11 @@ public struct GenerationResult {
                         reason: reason,
                         status: markers != nil ? .conflictMarkers : .keptLocal,
                         source: source,
-                        base: baseData != nil ? previousHash.map(objectPath) : nil,
-                        ours: diskIsText ? objectPath(diskHash) : nil,
-                        theirs: newIsText ? objectPath(newHash) : nil
+                        base: copies.paths.base,
+                        ours: copies.paths.ours,
+                        theirs: copies.paths.theirs
                     ),
+                    reportCopies: copies.files,
                     prompt: reason == .userEdit
                         ? "\(absPath) has been modified since last generation."
                         : "\(absPath) exists but wasn't previously generated."
@@ -719,10 +747,12 @@ public struct GenerationResult {
 
                 // Diverged orphan — user has edited a file the template wants to
                 // remove. Conflict.
-                let diskIsText = ObjectStore.isStorable(diskData)
-                if diskIsText {
-                    plan.objects[diskHash] = diskData
-                }
+                let copies = self.copies(
+                    relPath: orphan.path,
+                    base: store.read(orphan.path, hash: orphan.hash),
+                    ours: diskData,
+                    theirs: nil
+                )
                 let keep = Outcome(op: .noop, state: .keptOrphan, manifestHash: nil)
                 plan.append(.init(
                     absPath: absPath,
@@ -739,9 +769,10 @@ public struct GenerationResult {
                             path: orphan.path,
                             reason: .divergedOrphan,
                             status: .keptLocal,
-                            base: store.read(orphan.hash) != nil ? objectPath(orphan.hash) : nil,
-                            ours: diskIsText ? objectPath(diskHash) : nil
+                            base: copies.paths.base,
+                            ours: copies.paths.ours
                         ),
+                        reportCopies: copies.files,
                         prompt: "\(absPath) is no longer in the template but you've modified it."
                     )
                 ))
@@ -764,6 +795,7 @@ public struct GenerationResult {
                     // still record it so a resolver can deal with it.
                     plan.items[index].apply(pending.markers ?? pending.keep)
                     plan.items[index].reportEntry = pending.reportEntry
+                    plan.items[index].reportCopies = pending.reportCopies
             }
             plan.items[index].pendingConflict = nil
         }

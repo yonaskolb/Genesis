@@ -51,8 +51,8 @@ public struct TemplateSection: Equatable, Decodable {
     public var verify: String?
     public var preGen: String?
     public var postGen: String?
-    /// Whether generations are tracked in `.genesis/` (manifest + stored
-    /// objects) so later regenerations can merge and prune. Set it for
+    /// Whether generations are tracked in `.genesis/` (manifest +
+    /// base mirror) so later regenerations can merge and prune. Set it for
     /// project scaffolds; leave it off for templates that generate many
     /// independent components into one project. Defaults to false.
     public var track: Bool

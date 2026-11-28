@@ -32,9 +32,10 @@ public struct ConflictReport {
         /// Template file that produced this path, relative to the template's
         /// directory. Nil for inline `contents:` files and orphans.
         public var source: String?
-        /// Paths relative to the destination of the previous generation's
-        /// output, the user's version before the merge, and the new template
-        /// output. Nil when that version doesn't exist or isn't text.
+        /// Paths relative to the destination of readable copies of the
+        /// previous template output, the user's version before the merge,
+        /// and the new template output. Nil when that version doesn't exist
+        /// or isn't text.
         public var base: String?
         public var ours: String?
         public var theirs: String?
@@ -57,7 +58,7 @@ public struct ConflictReport {
             self.theirs = theirs
         }
 
-        var objectPaths: [String] {
+        var copyPaths: [String] {
             return [base, ours, theirs].compactMap { $0 }
         }
     }
@@ -80,6 +81,12 @@ public struct ConflictReport {
         return destination + ".genesis/conflicts/\(templateName).json"
     }
 
+    /// Where the readable base/ours/theirs copies for a template's conflicts
+    /// live: `.genesis/conflicts/{template}/{base|ours|theirs}/<path>`.
+    public static func copiesDirectory(in destination: Path, templateName: String) -> Path {
+        return destination + ".genesis/conflicts/\(templateName)"
+    }
+
     public static func read(from path: Path) throws -> ConflictReport? {
         guard path.exists else { return nil }
         let data: Data = try path.read()
@@ -90,7 +97,7 @@ public struct ConflictReport {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         if #available(macOS 10.15, *) {
-            // Object paths are meant to be read, so keep `/` unescaped.
+            // Copy paths are meant to be read, so keep `/` unescaped.
             encoder.outputFormatting.insert(.withoutEscapingSlashes)
         }
         let data = try encoder.encode(self)
@@ -104,6 +111,7 @@ public struct ConflictReport {
     @discardableResult
     public static func refresh(at path: Path, destination: Path) throws -> [Entry] {
         guard var report = try read(from: path) else { return [] }
+        let previous = report.conflicts
         report.conflicts = report.conflicts.filter { entry in
             let file = destination + entry.path
             switch (entry.status, entry.reason) {
@@ -116,12 +124,23 @@ public struct ConflictReport {
                     return true
             }
         }
+        // Delete the copies of resolved entries.
+        let remainingPaths = Set(report.conflicts.map { $0.path })
+        for entry in previous where !remainingPaths.contains(entry.path) {
+            for copy in entry.copyPaths {
+                try? (destination + copy).delete()
+            }
+        }
         if report.conflicts.isEmpty {
             try path.delete()
+            let copies = copiesDirectory(in: destination, templateName: report.template)
+            if copies.exists {
+                try copies.delete()
+            }
         } else {
             try report.write(to: path)
         }
-        try ObjectStore.prune(destination: destination)
+        try GenesisDirectory.cleanUp(in: destination)
         return report.conflicts
     }
 

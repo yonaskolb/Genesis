@@ -45,39 +45,57 @@ public class MergeTests: XCTestCase {
             .files.first { $0.path == path }?.hash
     }
 
-    func objectCount() throws -> Int {
-        let root = destination + ".genesis/objects"
-        guard root.exists else { return 0 }
-        return try root.recursiveChildren().filter { $0.isFile }.count
+    func baseFiles(_ name: String = "Merge") throws -> [String] {
+        let root = destination + ".genesis/base/\(name)"
+        guard root.exists else { return [] }
+        return try root.recursiveChildren().filter { $0.isFile }
+            .map { String($0.string.dropFirst(root.string.count + 1)) }
+            .sorted()
     }
 
-    // MARK: - Object store
+    // MARK: - Base mirror
 
-    func testGeneratedFilesAreStoredAsObjects() throws {
-        try generate(["a.txt": "one\n", "b.txt": "two\n"])
+    func testGeneratedFilesAreMirroredAsBase() throws {
+        try generate(["a.txt": "one\n", "Sources/b.txt": "two\n"])
 
-        let store = ObjectStore(destination: destination)
-        let hash = try XCTUnwrap(manifestHash("a.txt"))
-        XCTAssertEqual(store.read(hash), Data("one\n".utf8))
-        XCTAssertEqual(try objectCount(), 2)
+        XCTAssertEqual(try baseFiles(), ["Sources/b.txt", "a.txt"])
+        XCTAssertEqual(try read(".genesis/base/Merge/a.txt"), "one\n")
+        XCTAssertEqual(try read(".genesis/.gitignore"), "# Written by Genesis. Conflict reports are temporary, so don't commit them.\nconflicts/\n")
     }
 
-    func testUnreferencedObjectsArePruned() throws {
+    func testMirrorHoldsTemplateOutputNotMergedResult() throws {
+        try generate(["a.txt": "header\nmiddle\nfooter\n"])
+        try write("a.txt", "header (edited)\nmiddle\nfooter\n")
+        try generate(["a.txt": "header\nmiddle\nfooter v2\n"])
+
+        XCTAssertEqual(try read(".genesis/base/Merge/a.txt"), "header\nmiddle\nfooter v2\n")
+    }
+
+    func testMirrorDropsFilesNoLongerGenerated() throws {
+        try generate(["a.txt": "a\n", "Sources/b.txt": "b\n"])
+        try generate(["a.txt": "a2\n"])
+
+        XCTAssertEqual(try baseFiles(), ["a.txt"])
+        XCTAssertFalse((destination + ".genesis/base/Merge/Sources").exists)
+    }
+
+    func testKeptFileMirrorStaysAtAppliedOutput() throws {
         try generate(["a.txt": "v1\n"])
-        try generate(["a.txt": "v2\n"])
+        try write("a.txt", "mine\n")
+        try generate(["a.txt": "v2\n"], onConflict: .keep)
 
-        XCTAssertEqual(try objectCount(), 1)
-        let store = ObjectStore(destination: destination)
-        XCTAssertNotNil(store.read(try XCTUnwrap(manifestHash("a.txt"))))
+        XCTAssertEqual(try read(".genesis/base/Merge/a.txt"), "v1\n")
     }
 
-    func testObjectsSharedBetweenTemplatesAreKept() throws {
-        try generate(["a.txt": "same\n"], name: "One")
-        try generate(["b.txt": "same\n"], name: "Two")
-        try generate(["b.txt": "changed\n"], name: "Two")
+    func testEditedMirrorIsNotUsedAsBase() throws {
+        try generate(["a.txt": "one\ntwo\n"])
+        try write(".genesis/base/Merge/a.txt", "tampered\n")
+        try write("a.txt", "one (edited)\ntwo\n")
 
-        let store = ObjectStore(destination: destination)
-        XCTAssertNotNil(store.read(try XCTUnwrap(manifestHash("a.txt", name: "One"))))
+        try generate(["a.txt": "one\ntwo (template)\n"])
+
+        // Falls back to whole-file markers instead of merging against a wrong base.
+        XCTAssertTrue(try read("a.txt").hasPrefix("<<<<<<< yours\none (edited)\ntwo\n=======\n"))
     }
 
     // MARK: - Merging
@@ -145,9 +163,9 @@ public class MergeTests: XCTestCase {
     }
 
     func testMissingBaseObjectFallsBackToWholeFileMarkers() throws {
-        // A manifest from before the object store existed has hashes but no objects.
+        // E.g. a manifest from before the base mirror existed.
         try generate(["a.txt": "one\ntwo\n"])
-        try (destination + ".genesis/objects").delete()
+        try (destination + ".genesis/base").delete()
         try write("a.txt", "one (edited)\ntwo\n")
 
         try generate(["a.txt": "one\ntwo (template)\n"])
@@ -222,15 +240,23 @@ public class MergeTests: XCTestCase {
         XCTAssertFalse(ConflictReport.path(in: destination, templateName: "Merge").exists)
     }
 
-    func testReportObjectsSurvivePruning() throws {
+    func testReportCopiesAreReadable() throws {
         try generate(["a.txt": "1\n"])
         try write("a.txt", "2\n")
         let result = try generate(["a.txt": "3\n"])
 
-        // "ours" (2) is only referenced by the report, and must not be pruned.
         let entry = try XCTUnwrap(result.conflictReport?.conflicts.first)
+        XCTAssertEqual(entry.base, ".genesis/conflicts/Merge/base/a.txt")
+        XCTAssertEqual(entry.ours, ".genesis/conflicts/Merge/ours/a.txt")
+        XCTAssertEqual(entry.theirs, ".genesis/conflicts/Merge/theirs/a.txt")
         XCTAssertEqual(try read(XCTUnwrap(entry.ours)), "2\n")
         XCTAssertEqual(try read(XCTUnwrap(entry.base)), "1\n")
+
+        // Resolving removes the report and its copies.
+        try write("a.txt", "2 and 3\n")
+        try ConflictReport.refresh(at: XCTUnwrap(result.conflictReportPath), destination: destination)
+        XCTAssertFalse((destination + ".genesis/conflicts").exists)
+        XCTAssertTrue((destination + ".genesis/base/Merge/a.txt").exists)
     }
 
     func testAgentPromptListsConflicts() throws {
