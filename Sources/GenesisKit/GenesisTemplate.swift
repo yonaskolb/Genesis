@@ -51,6 +51,11 @@ public struct TemplateSection: Equatable, Decodable {
     public var verify: String?
     public var preGen: String?
     public var postGen: String?
+    /// Whether generations are tracked in `.genesis/` (manifest + stored
+    /// objects) so later regenerations can merge and prune. Set it for
+    /// project scaffolds; leave it off for templates that generate many
+    /// independent components into one project. Defaults to false.
+    public var track: Bool
 
     public init(
         name: String? = nil,
@@ -58,7 +63,8 @@ public struct TemplateSection: Equatable, Decodable {
         options: [Option] = [],
         verify: String? = nil,
         preGen: String? = nil,
-        postGen: String? = nil
+        postGen: String? = nil,
+        track: Bool = false
     ) {
         self.name = name
         self.files = files
@@ -66,6 +72,7 @@ public struct TemplateSection: Equatable, Decodable {
         self.verify = verify
         self.preGen = preGen
         self.postGen = postGen
+        self.track = track
     }
 
     enum CodingKeys: String, CodingKey {
@@ -75,6 +82,7 @@ public struct TemplateSection: Equatable, Decodable {
         case verify
         case preGen = "pre_gen"
         case postGen = "post_gen"
+        case track
     }
 
     public init(from decoder: Decoder) throws {
@@ -85,5 +93,6 @@ public struct TemplateSection: Equatable, Decodable {
         verify = try container.decodeIfPresent(String.self, forKey: .verify)
         preGen = try container.decodeIfPresent(String.self, forKey: .preGen)
         postGen = try container.decodeIfPresent(String.self, forKey: .postGen)
+        track = try container.decodeIfPresent(Bool.self, forKey: .track) ?? false
     }
 }

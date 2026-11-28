@@ -45,6 +45,47 @@ struct ObjectStore {
         try path.write(data)
     }
 
+    /// The hash an object path (absolute, or relative to the destination)
+    /// refers to: its last two path components joined.
+    static func hash(fromPath objectPath: String) -> String? {
+        let components = Path(objectPath).components
+        guard components.count >= 2 else { return nil }
+        return components[components.count - 2] + components[components.count - 1]
+    }
+
+    /// Deletes objects that no manifest or conflict report in `destination`
+    /// refers to, then removes `.genesis/` subdirectories left empty (an
+    /// untracked generation leaves nothing behind once its conflicts are
+    /// resolved). Reads every template's manifest, since several templates
+    /// can share one destination and one store.
+    static func prune(destination: Path) throws {
+        var keeping: Set<String> = []
+        let manifestsDir = destination + ".genesis/manifests"
+        if manifestsDir.isDirectory {
+            for path in try manifestsDir.children() where path.extension == "json" {
+                if let manifest = try? Manifest.read(from: path) {
+                    keeping.formUnion(manifest.files.map { $0.hash })
+                }
+            }
+        }
+        let conflictsDir = destination + ".genesis/conflicts"
+        if conflictsDir.isDirectory {
+            for path in try conflictsDir.children() where path.extension == "json" {
+                if let report = try? ConflictReport.read(from: path) {
+                    keeping.formUnion(report.conflicts.flatMap { $0.objectPaths }.compactMap(hash(fromPath:)))
+                }
+            }
+        }
+        try ObjectStore(destination: destination).prune(keeping: keeping)
+
+        let genesisDir = destination + ".genesis"
+        for dir in [genesisDir + "objects", conflictsDir, manifestsDir, genesisDir] {
+            if dir.isDirectory, try dir.children().isEmpty {
+                try dir.delete()
+            }
+        }
+    }
+
     /// Deletes every object whose hash isn't in `keeping`, then removes empty
     /// prefix directories.
     func prune(keeping: Set<String>) throws {

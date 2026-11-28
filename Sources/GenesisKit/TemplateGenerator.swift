@@ -31,6 +31,7 @@ public class TemplateGenerator {
         return GenerationResult(
             templateName: template.name,
             templatePath: template.path,
+            track: template.section.track,
             files: generatedFiles,
             context: context,
             answers: answers
@@ -202,6 +203,8 @@ public struct GenerationResult {
     /// Path of the template manifest that produced this result. Recorded in
     /// the conflict report so a resolver can read the source templates.
     public let templatePath: Path?
+    /// The template's `track` setting; the default for `writeFiles`.
+    public let track: Bool
     public let files: [GeneratedFile]
     public let context: Context
     public let answers: [Answer]
@@ -209,12 +212,14 @@ public struct GenerationResult {
     public init(
         templateName: String,
         templatePath: Path? = nil,
+        track: Bool = false,
         files: [GeneratedFile],
         context: Context,
         answers: [Answer]
     ) {
         self.templateName = templateName
         self.templatePath = templatePath
+        self.track = track
         self.files = files
         self.context = context
         self.answers = answers
@@ -229,13 +234,24 @@ public struct GenerationResult {
     /// deletes). The split exists so `.error` mode can throw before any disk
     /// mutation, and so `.prompt` can ask all questions up front rather than
     /// mid-write.
+    ///
+    /// - Parameter track: whether to record this generation in `.genesis/`
+    ///   (manifest + object store) so later runs can merge and prune. Nil uses
+    ///   the template's `track` setting. Untracked runs ignore any existing
+    ///   manifest, never prune, and treat existing differing files as
+    ///   collisions; only a conflict report (and the objects it refers to) is
+    ///   written, and only when there are conflicts.
     @discardableResult
     public func writeFiles(
         path: Path,
         genesisVersion: String = "unknown",
-        onConflict: ConflictResolution = .merge
+        onConflict: ConflictResolution = .merge,
+        track: Bool? = nil
     ) throws -> WriteResult {
-        let previousManifest = try Manifest.read(from: Manifest.path(in: path, templateName: templateName))
+        let track = track ?? self.track
+        let previousManifest = track
+            ? try Manifest.read(from: Manifest.path(in: path, templateName: templateName))
+            : nil
         // Flatten previous manifest entries into a path→hash dict for O(1)
         // lookup during the per-file three-way compare.
         let previousEntries: [String: String] = previousManifest
@@ -323,17 +339,20 @@ public struct GenerationResult {
         for staleTemp in plan.staleTemps {
             try staleTemp.delete()
         }
-        for (hash, data) in plan.objects {
+        let reportEntries = plan.items.compactMap { $0.reportEntry }
+        var objectsToWrite = plan.objects
+        if !track {
+            // Untracked: only keep the versions the conflict report points at.
+            let referenced = Set(reportEntries.flatMap { $0.objectPaths }.compactMap(ObjectStore.hash(fromPath:)))
+            objectsToWrite = objectsToWrite.filter { referenced.contains($0.key) }
+        }
+        for (hash, data) in objectsToWrite {
             try store.write(data, hash: hash)
         }
         var fileResults: [FileResult] = []
         var entries: [Manifest.FileEntry] = []
-        var reportEntries: [ConflictReport.Entry] = []
         for item in plan.items {
             try applyItem(item, root: path, fileResults: &fileResults, entries: &entries)
-            if let entry = item.reportEntry {
-                reportEntries.append(entry)
-            }
         }
 
         // Manifest write happens AFTER the apply loop on purpose: the loop's
@@ -341,8 +360,10 @@ public struct GenerationResult {
         // orphan leaves it empty, and this write recreates it. If you ever
         // reorder these blocks, pruneEmptyParents' explicit `.genesis/`
         // skip is what keeps the manifest dir safe — don't remove that either.
-        let manifest = Manifest(genesisVersion: genesisVersion, options: context, files: entries)
-        try manifest.write(to: Manifest.path(in: path, templateName: templateName))
+        if track {
+            let manifest = Manifest(genesisVersion: genesisVersion, options: context, files: entries)
+            try manifest.write(to: Manifest.path(in: path, templateName: templateName))
+        }
 
         let reportPath = ConflictReport.path(in: path, templateName: templateName)
         var report: ConflictReport?
@@ -362,42 +383,13 @@ public struct GenerationResult {
             report = newReport
         }
 
-        try pruneObjects(store: store, root: path)
+        try ObjectStore.prune(destination: path)
 
         return WriteResult(
             files: fileResults,
             conflictReport: report,
             conflictReportPath: report == nil ? nil : reportPath
         )
-    }
-
-    /// Deletes objects that no manifest or conflict report in the destination
-    /// refers to. Reads every template's manifest, since several templates can
-    /// share one destination and one store.
-    private func pruneObjects(store: ObjectStore, root: Path) throws {
-        var keeping: Set<String> = []
-        let manifestsDir = root + ".genesis/manifests"
-        if manifestsDir.isDirectory {
-            for path in try manifestsDir.children() where path.extension == "json" {
-                if let manifest = try? Manifest.read(from: path) {
-                    keeping.formUnion(manifest.files.map { $0.hash })
-                }
-            }
-        }
-        let conflictsDir = root + ".genesis/conflicts"
-        if conflictsDir.isDirectory {
-            for path in try conflictsDir.children() where path.extension == "json" {
-                if let report = try? ConflictReport.read(from: path) {
-                    for objectPath in report.conflicts.flatMap({ $0.objectPaths }) {
-                        let components = Path(objectPath).components
-                        if components.count >= 2 {
-                            keeping.insert(components[components.count - 2] + components[components.count - 1])
-                        }
-                    }
-                }
-            }
-        }
-        try store.prune(keeping: keeping)
     }
 
     // MARK: - Plan model

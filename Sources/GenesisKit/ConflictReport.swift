@@ -121,6 +121,7 @@ public struct ConflictReport {
         } else {
             try report.write(to: path)
         }
+        try ObjectStore.prune(destination: destination)
         return report.conflicts
     }
 

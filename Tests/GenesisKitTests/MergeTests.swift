@@ -21,14 +21,15 @@ public class MergeTests: XCTestCase {
     func generate(
         _ files: [String: String],
         name: String = "Merge",
-        onConflict: ConflictResolution = .merge
+        onConflict: ConflictResolution = .merge,
+        track: Bool = true
     ) throws -> WriteResult {
         let section = TemplateSection(files: files.sorted { $0.key < $1.key }.map {
             File(type: .contents($0.value), path: $0.key)
         })
         return try TemplateGenerator(template: GenesisTemplate(name: name, path: "", section: section))
             .generate(context: ["flavour": "test"], interactive: false)
-            .writeFiles(path: destination, genesisVersion: "test", onConflict: onConflict)
+            .writeFiles(path: destination, genesisVersion: "test", onConflict: onConflict, track: track)
     }
 
     func read(_ path: String) throws -> String {
@@ -246,5 +247,65 @@ public class MergeTests: XCTestCase {
         XCTAssertTrue(TextMerge.containsConflictMarkers("a\n<<<<<<< yours\nb\n=======\nc\n>>>>>>> template\n"))
         XCTAssertFalse(TextMerge.containsConflictMarkers("a\n=======\nb\n"))
         XCTAssertFalse(TextMerge.containsConflictMarkers(">>>>>>> template\n<<<<<<< yours\n"))
+    }
+
+    // MARK: - Untracked
+
+    func testUntrackedGenerationsDoNotPruneEachOther() throws {
+        try generate(["Sources/Login/Login.swift": "struct Login {}\n"], name: "Component", track: false)
+        let result = try generate(["Sources/Profile/Profile.swift": "struct Profile {}\n"], name: "Component", track: false)
+
+        XCTAssertEqual(try read("Sources/Login/Login.swift"), "struct Login {}\n")
+        XCTAssertEqual(try read("Sources/Profile/Profile.swift"), "struct Profile {}\n")
+        XCTAssertTrue(result.removed.isEmpty)
+        XCTAssertFalse((destination + ".genesis").exists)
+    }
+
+    func testUntrackedTreatsExistingFilesAsCollisions() throws {
+        try write("a.txt", "mine\n")
+
+        let result = try generate(["a.txt": "template\n"], track: false)
+
+        XCTAssertEqual(try read("a.txt"), "<<<<<<< yours\nmine\n=======\ntemplate\n>>>>>>> template\n")
+        let entry = try XCTUnwrap(result.conflictReport?.conflicts.first)
+        XCTAssertEqual(entry.reason, .collision)
+        XCTAssertEqual(try read(XCTUnwrap(entry.ours)), "mine\n")
+        XCTAssertFalse(Manifest.path(in: destination, templateName: "Merge").exists)
+
+        // Once resolved, nothing is left in .genesis.
+        try write("a.txt", "resolved\n")
+        try ConflictReport.refresh(at: XCTUnwrap(result.conflictReportPath), destination: destination)
+        XCTAssertFalse((destination + ".genesis").exists)
+    }
+
+    func testUntrackedIgnoresExistingManifest() throws {
+        try generate(["a.txt": "a\n", "b.txt": "b\n"])
+        let result = try generate(["c.txt": "c\n"], track: false)
+
+        // A tracked manifest from before is neither used for pruning nor rewritten.
+        XCTAssertTrue((destination + "a.txt").exists)
+        XCTAssertTrue(result.removed.isEmpty)
+        XCTAssertNotNil(try manifestHash("a.txt"))
+        XCTAssertNil(try manifestHash("c.txt"))
+    }
+
+    func testTrackDefaultsToTemplateSetting() throws {
+        func write(track: Bool) throws {
+            let section = TemplateSection(files: [File(type: .contents("x"), path: "x.txt")], track: track)
+            try TemplateGenerator(template: GenesisTemplate(name: "Default\(track)", path: "", section: section))
+                .generate(context: [:], interactive: false)
+                .writeFiles(path: destination, genesisVersion: "test")
+        }
+        try write(track: true)
+        try write(track: false)
+        XCTAssertTrue(Manifest.path(in: destination, templateName: "Defaulttrue").exists)
+        XCTAssertFalse(Manifest.path(in: destination, templateName: "Defaultfalse").exists)
+    }
+
+    func testTrackIsDecodedFromTemplate() throws {
+        let tracked = try GenesisTemplate(path: "template.yml", string: "track: true\nfiles: []\n")
+        let untracked = try GenesisTemplate(path: "template.yml", string: "files: []\n")
+        XCTAssertTrue(tracked.section.track)
+        XCTAssertFalse(untracked.section.track)
     }
 }

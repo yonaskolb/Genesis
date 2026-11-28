@@ -25,6 +25,10 @@ class GenerateCommand: Command {
 
     let resolver = Key<String>("--resolver", description: "Command to run when conflicts remain after generating, e.g. \"claude -p\". It runs in the destination with resolution instructions on stdin and the report path in $GENESIS_CONFLICT_REPORT.")
 
+    let track = Flag("--track", description: "Record this generation in .genesis/ so later regenerations can merge and remove old files. Overrides the template's track setting")
+
+    let noTrack = Flag("--no-track", description: "Don't record this generation in .genesis/, e.g. for generating one of many components. Overrides the template's track setting")
+
     let verify = Flag("--verify", description: "Run the template's verify command in the destination directory after generation")
 
     let stream: Streams
@@ -117,7 +121,8 @@ class GenerateCommand: Command {
             writeResult = try result.writeFiles(
                 path: destinationPath,
                 genesisVersion: GenesisCLI.version,
-                onConflict: resolution
+                onConflict: resolution,
+                track: track.value ? true : noTrack.value ? false : nil
             )
         } catch let error as ConflictsError {
             stream.error <<< error.description

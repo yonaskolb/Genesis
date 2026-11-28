@@ -1,6 +1,7 @@
 # This template is a work in progress
 # It will be used to generate an Xcode project
 name: XcodeProject
+track: true
 options:
   - name: project
     description: The name of the project

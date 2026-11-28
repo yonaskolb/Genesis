@@ -67,6 +67,7 @@ public class CLITests: XCTestCase {
         let templatePath = workDir + "template.yml"
         try templatePath.write("""
         name: EnvFilterTest
+        track: true
         options:
           - name: GENESIS_TEST_DECLARED
             type: string
@@ -110,6 +111,7 @@ public class CLITests: XCTestCase {
         func writeTemplate(_ value: String) throws {
             try templatePath.write("""
             name: ResolverTest
+            track: true
             files:
               - path: out.txt
                 contents: "\(value)"

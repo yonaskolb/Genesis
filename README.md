@@ -99,6 +99,7 @@ Options:
   -p, --option-path <value>    Path to a yaml or json file containing options
   --on-conflict <value>        How to resolve files where the template and local edits changed the same lines: merge (default), prompt, overwrite, keep, or error
   --resolver <value>           Command to run when conflicts remain, e.g. "claude -p"
+  --track / --no-track         Record (or don't record) this generation in .genesis/ for later merging. Overrides the template's track setting
   --verify                     Run the template's verify command after generation
 ```
 
@@ -182,7 +183,9 @@ Options are structured input for the `Stencil` templates. They serve as document
 
 ## Regenerating
 
-Genesis records what it generated in `.genesis/` in the destination, so you can regenerate a project after changing the template or its options, even if you've edited the generated files since. Check `.genesis/` into source control.
+Templates that scaffold a whole project can set `track: true` at the top level (or pass `--track`). Genesis then records what it generated in `.genesis/` in the destination, so you can regenerate the project after changing the template or its options, even if you've edited the generated files since. Check `.genesis/` into source control.
+
+Templates that generate one of many components into a project should leave tracking off (the default, or `--no-track`). Each run just writes its files and leaves other components alone. Existing files that differ are still never overwritten silently: they're handled as conflicts as described below.
 
 - `.genesis/manifests/{template}.json` lists each generated file and its hash, plus the options used.
 - `.genesis/objects/` stores the contents of each generated text file, named by that hash. This is the base for a 3-way merge.

@@ -22,7 +22,7 @@ public class WritingTests: XCTestCase {
             "names": "Sarah, Stephen"
         ]
         let result = try generator.generate(context: context, interactive: false)
-        try result.writeFiles(path: fixturePath + "generated", genesisVersion: "test")
+        try result.writeFiles(path: fixturePath + "generated", genesisVersion: "test", track: true)
     }
 
     func testManifestPrunesOrphans() throws {
@@ -38,7 +38,7 @@ public class WritingTests: XCTestCase {
         ]
         let firstTemplate = GenesisTemplate(name: "PruneTest", path: "", section: TemplateSection(files: firstFiles))
         let firstResult = try TemplateGenerator(template: firstTemplate).generate(context: [:], interactive: false)
-        try firstResult.writeFiles(path: destination, genesisVersion: "test")
+        try firstResult.writeFiles(path: destination, genesisVersion: "test", track: true)
 
         XCTAssertTrue((destination + "Sources/A.swift").exists)
         XCTAssertTrue((destination + "Sources/B.swift").exists)
@@ -47,7 +47,7 @@ public class WritingTests: XCTestCase {
         let secondFiles = [File(type: .contents("a"), path: "Sources/A.swift")]
         let secondTemplate = GenesisTemplate(name: "PruneTest", path: "", section: TemplateSection(files: secondFiles))
         let secondResult = try TemplateGenerator(template: secondTemplate).generate(context: [:], interactive: false)
-        let result = try secondResult.writeFiles(path: destination, genesisVersion: "test")
+        let result = try secondResult.writeFiles(path: destination, genesisVersion: "test", track: true)
 
         XCTAssertTrue((destination + "Sources/A.swift").exists)
         XCTAssertFalse((destination + "Sources/B.swift").exists)
@@ -69,14 +69,14 @@ public class WritingTests: XCTestCase {
         ]
         let firstTemplate = GenesisTemplate(name: "ModifiedTest", path: "", section: TemplateSection(files: firstFiles))
         let firstResult = try TemplateGenerator(template: firstTemplate).generate(context: [:], interactive: false)
-        try firstResult.writeFiles(path: destination, genesisVersion: "test")
+        try firstResult.writeFiles(path: destination, genesisVersion: "test", track: true)
 
         try (destination + "B.swift").write("user edits")
 
         let secondFiles = [File(type: .contents("a"), path: "A.swift")]
         let secondTemplate = GenesisTemplate(name: "ModifiedTest", path: "", section: TemplateSection(files: secondFiles))
         let secondResult = try TemplateGenerator(template: secondTemplate).generate(context: [:], interactive: false)
-        let result = try secondResult.writeFiles(path: destination, genesisVersion: "test", onConflict: .keep)
+        let result = try secondResult.writeFiles(path: destination, genesisVersion: "test", onConflict: .keep, track: true)
 
         XCTAssertTrue((destination + "B.swift").exists)
         XCTAssertTrue(result.removed.isEmpty)
@@ -100,7 +100,7 @@ public class WritingTests: XCTestCase {
             context: ["key_z": "z", "key_a": "a", "key_m": "m"],
             interactive: false
         )
-        try result.writeFiles(path: destination, genesisVersion: "1.2.3")
+        try result.writeFiles(path: destination, genesisVersion: "1.2.3", track: true)
 
         let manifestPath = destination + ".genesis/manifests/FormatTest.json"
         XCTAssertTrue(manifestPath.exists)
@@ -149,7 +149,7 @@ public class WritingTests: XCTestCase {
         ]
         let template = GenesisTemplate(name: "FirstGen", path: "", section: TemplateSection(files: files))
         let result = try TemplateGenerator(template: template).generate(context: [:], interactive: false)
-        let write = try result.writeFiles(path: destination, genesisVersion: "test")
+        let write = try result.writeFiles(path: destination, genesisVersion: "test", track: true)
 
         XCTAssertEqual(write.created.count, 2)
         XCTAssertTrue(write.removed.isEmpty)
@@ -171,7 +171,7 @@ public class WritingTests: XCTestCase {
         let firstTemplate = GenesisTemplate(name: "EmptyParent", path: "", section: TemplateSection(files: firstFiles))
         try TemplateGenerator(template: firstTemplate)
             .generate(context: [:], interactive: false)
-            .writeFiles(path: destination, genesisVersion: "test")
+            .writeFiles(path: destination, genesisVersion: "test", track: true)
 
         XCTAssertTrue((destination + "Sources/Deep/Nested.swift").exists)
 
@@ -179,7 +179,7 @@ public class WritingTests: XCTestCase {
         let secondTemplate = GenesisTemplate(name: "EmptyParent", path: "", section: TemplateSection(files: secondFiles))
         try TemplateGenerator(template: secondTemplate)
             .generate(context: [:], interactive: false)
-            .writeFiles(path: destination, genesisVersion: "test")
+            .writeFiles(path: destination, genesisVersion: "test", track: true)
 
         XCTAssertFalse((destination + "Sources/Deep/Nested.swift").exists)
         XCTAssertFalse((destination + "Sources/Deep").exists, "empty Deep/ should be pruned")
@@ -212,10 +212,10 @@ public class WritingTests: XCTestCase {
 
         try TemplateGenerator(template: templateA)
             .generate(context: [:], interactive: false)
-            .writeFiles(path: destination, genesisVersion: "test")
+            .writeFiles(path: destination, genesisVersion: "test", track: true)
         try TemplateGenerator(template: templateB)
             .generate(context: [:], interactive: false)
-            .writeFiles(path: destination, genesisVersion: "test")
+            .writeFiles(path: destination, genesisVersion: "test", track: true)
 
         XCTAssertTrue((destination + ".genesis/manifests/TemplateA.json").exists)
         XCTAssertTrue((destination + ".genesis/manifests/TemplateB.json").exists)
@@ -230,7 +230,7 @@ public class WritingTests: XCTestCase {
         )
         let result = try TemplateGenerator(template: smallerA)
             .generate(context: [:], interactive: false)
-            .writeFiles(path: destination, genesisVersion: "test")
+            .writeFiles(path: destination, genesisVersion: "test", track: true)
 
         XCTAssertFalse((destination + "A2.swift").exists, "A's orphan should be removed")
         XCTAssertTrue((destination + "B1.swift").exists, "B's file must survive")
@@ -259,14 +259,14 @@ public class WritingTests: XCTestCase {
         )
         let firstWrite = try TemplateGenerator(template: template)
             .generate(context: [:], interactive: false)
-            .writeFiles(path: destination, genesisVersion: "test")
+            .writeFiles(path: destination, genesisVersion: "test", track: true)
         XCTAssertEqual(firstWrite.created.count, 2)
         XCTAssertTrue(firstWrite.unchanged.isEmpty)
 
         // Second run, source unchanged → all files should be unchanged.
         let secondWrite = try TemplateGenerator(template: template)
             .generate(context: [:], interactive: false)
-            .writeFiles(path: destination, genesisVersion: "test")
+            .writeFiles(path: destination, genesisVersion: "test", track: true)
         XCTAssertEqual(secondWrite.unchanged.count, 2)
         XCTAssertTrue(secondWrite.modified.isEmpty)
         XCTAssertTrue(secondWrite.created.isEmpty)
@@ -275,7 +275,7 @@ public class WritingTests: XCTestCase {
         try (sourceDir + "one.txt").write("one-updated")
         let thirdWrite = try TemplateGenerator(template: template)
             .generate(context: [:], interactive: false)
-            .writeFiles(path: destination, genesisVersion: "test")
+            .writeFiles(path: destination, genesisVersion: "test", track: true)
         XCTAssertEqual(thirdWrite.modified.count, 1)
         XCTAssertEqual(thirdWrite.unchanged.count, 1)
     }
@@ -325,7 +325,7 @@ public class WritingTests: XCTestCase {
         let firstTemplate = GenesisTemplate(name: "MissingOrphan", path: "", section: TemplateSection(files: firstFiles))
         try TemplateGenerator(template: firstTemplate)
             .generate(context: [:], interactive: false)
-            .writeFiles(path: destination, genesisVersion: "test")
+            .writeFiles(path: destination, genesisVersion: "test", track: true)
 
         // User deletes B.swift manually.
         try (destination + "B.swift").delete()
@@ -334,7 +334,7 @@ public class WritingTests: XCTestCase {
         let secondTemplate = GenesisTemplate(name: "MissingOrphan", path: "", section: TemplateSection(files: secondFiles))
         let result = try TemplateGenerator(template: secondTemplate)
             .generate(context: [:], interactive: false)
-            .writeFiles(path: destination, genesisVersion: "test")
+            .writeFiles(path: destination, genesisVersion: "test", track: true)
 
         // File was already gone — nothing to delete, no error, no keptOrphan.
         XCTAssertTrue(result.removed.isEmpty)
@@ -365,7 +365,7 @@ public class WritingTests: XCTestCase {
         )
         try TemplateGenerator(template: template)
             .generate(context: context, interactive: false)
-            .writeFiles(path: destination, genesisVersion: "test")
+            .writeFiles(path: destination, genesisVersion: "test", track: true)
 
         let manifestPath = destination + ".genesis/manifests/RoundTrip.json"
         let manifest = try Manifest.read(from: manifestPath)
@@ -400,7 +400,7 @@ public class WritingTests: XCTestCase {
         ]
         let template1 = GenesisTemplate(name: "StatesTest", path: "", section: TemplateSection(files: firstFiles))
         let result1 = try TemplateGenerator(template: template1).generate(context: [:], interactive: false)
-        let write1 = try result1.writeFiles(path: destination, genesisVersion: "test")
+        let write1 = try result1.writeFiles(path: destination, genesisVersion: "test", track: true)
         XCTAssertEqual(write1.created.count, 2)
         XCTAssertTrue(write1.modified.isEmpty)
         XCTAssertTrue(write1.unchanged.isEmpty)
@@ -412,7 +412,7 @@ public class WritingTests: XCTestCase {
         ]
         let template2 = GenesisTemplate(name: "StatesTest", path: "", section: TemplateSection(files: secondFiles))
         let result2 = try TemplateGenerator(template: template2).generate(context: [:], interactive: false)
-        let write2 = try result2.writeFiles(path: destination, genesisVersion: "test")
+        let write2 = try result2.writeFiles(path: destination, genesisVersion: "test", track: true)
         XCTAssertEqual(write2.unchanged.count, 1)
         XCTAssertEqual(write2.modified.count, 1)
         XCTAssertEqual(write2.created.count, 1)
@@ -448,7 +448,7 @@ public class WritingTests: XCTestCase {
         )
         let result = try TemplateGenerator(template: template)
             .generate(context: [:], interactive: false)
-            .writeFiles(path: destination, genesisVersion: "test")
+            .writeFiles(path: destination, genesisVersion: "test", track: true)
 
         XCTAssertFalse(staleTemp.exists, "stale temp should be cleaned up")
         XCTAssertTrue((destination + "copied/one.txt").exists)
@@ -476,7 +476,7 @@ public class WritingTests: XCTestCase {
         let template = GenesisTemplate(name: "FirstGenPreexisting", path: "", section: TemplateSection(files: files))
         let result = try TemplateGenerator(template: template)
             .generate(context: [:], interactive: false)
-            .writeFiles(path: destination, genesisVersion: "test")
+            .writeFiles(path: destination, genesisVersion: "test", track: true)
 
         XCTAssertEqual(result.created.count, 1)
         XCTAssertTrue(result.keptOrphans.isEmpty, "no manifest means no orphan scan")
@@ -509,7 +509,7 @@ public class WritingTests: XCTestCase {
         let firstTemplate = GenesisTemplate(name: "GenesisDir", path: "", section: TemplateSection(files: firstFiles))
         try TemplateGenerator(template: firstTemplate)
             .generate(context: [:], interactive: false)
-            .writeFiles(path: destination, genesisVersion: "test")
+            .writeFiles(path: destination, genesisVersion: "test", track: true)
 
         XCTAssertTrue((destination + ".genesis/manifests/GenesisDir.json").exists)
 
@@ -518,7 +518,7 @@ public class WritingTests: XCTestCase {
         let secondTemplate = GenesisTemplate(name: "GenesisDir", path: "", section: TemplateSection(files: []))
         try TemplateGenerator(template: secondTemplate)
             .generate(context: [:], interactive: false)
-            .writeFiles(path: destination, genesisVersion: "test")
+            .writeFiles(path: destination, genesisVersion: "test", track: true)
 
         XCTAssertFalse((destination + "deep").exists, "orphan's empty parents should be pruned")
         XCTAssertTrue((destination + ".genesis/manifests/GenesisDir.json").exists, ".genesis must survive")
@@ -542,12 +542,12 @@ public class WritingTests: XCTestCase {
 
         try TemplateGenerator(template: template)
             .generate(context: ["include_optional": true], interactive: false)
-            .writeFiles(path: destination, genesisVersion: "test")
+            .writeFiles(path: destination, genesisVersion: "test", track: true)
         XCTAssertTrue((destination + "Optional.swift").exists)
 
         let result = try TemplateGenerator(template: template)
             .generate(context: ["include_optional": false], interactive: false)
-            .writeFiles(path: destination, genesisVersion: "test")
+            .writeFiles(path: destination, genesisVersion: "test", track: true)
 
         XCTAssertFalse((destination + "Optional.swift").exists, "excluded file should become an orphan and get pruned")
         XCTAssertEqual(result.removed.count, 1)
@@ -570,7 +570,7 @@ public class WritingTests: XCTestCase {
         )
         try TemplateGenerator(template: template)
             .generate(context: [:], interactive: false)
-            .writeFiles(path: destination, genesisVersion: "4.2.1")
+            .writeFiles(path: destination, genesisVersion: "4.2.1", track: true)
 
         let manifest = try Manifest.read(from: destination + ".genesis/manifests/VersionTest.json")
         XCTAssertEqual(manifest?.genesisVersion, "4.2.1")
@@ -593,10 +593,10 @@ public class WritingTests: XCTestCase {
 
         try TemplateGenerator(template: template)
             .generate(context: [:], interactive: false)
-            .writeFiles(path: destination, genesisVersion: "test")
+            .writeFiles(path: destination, genesisVersion: "test", track: true)
         let second = try TemplateGenerator(template: template)
             .generate(context: [:], interactive: false)
-            .writeFiles(path: destination, genesisVersion: "test")
+            .writeFiles(path: destination, genesisVersion: "test", track: true)
 
         XCTAssertEqual(second.unchanged.count, 2)
         XCTAssertTrue(second.created.isEmpty)
@@ -620,7 +620,7 @@ public class WritingTests: XCTestCase {
             let template = GenesisTemplate(name: "Cycles", path: "", section: TemplateSection(files: files))
             return try TemplateGenerator(template: template)
                 .generate(context: [:], interactive: false)
-                .writeFiles(path: destination, genesisVersion: "test")
+                .writeFiles(path: destination, genesisVersion: "test", track: true)
         }
 
         // Cycle 1: A, B
@@ -669,7 +669,7 @@ public class WritingTests: XCTestCase {
         )
         try TemplateGenerator(template: template)
             .generate(context: context, interactive: false)
-            .writeFiles(path: destination, genesisVersion: "test")
+            .writeFiles(path: destination, genesisVersion: "test", track: true)
 
         let manifest = try Manifest.read(from: destination + ".genesis/manifests/OptionsPersist.json")
         XCTAssertEqual(manifest?.options["project"] as? String, "Acme")
@@ -702,7 +702,7 @@ public class WritingTests: XCTestCase {
         // First run: lays down template.txt and a manifest.
         try TemplateGenerator(template: template)
             .generate(context: [:], interactive: false)
-            .writeFiles(path: destination, genesisVersion: "test")
+            .writeFiles(path: destination, genesisVersion: "test", track: true)
 
         // User drops their own file alongside the template's content.
         let userFile = destination + "copied/user-notes.md"
@@ -714,7 +714,7 @@ public class WritingTests: XCTestCase {
 
         let result = try TemplateGenerator(template: template)
             .generate(context: [:], interactive: false)
-            .writeFiles(path: destination, genesisVersion: "test")
+            .writeFiles(path: destination, genesisVersion: "test", track: true)
 
         // Template file stays unchanged, user files survive untouched.
         XCTAssertTrue((destination + "copied/template.txt").exists)
@@ -756,7 +756,7 @@ public class WritingTests: XCTestCase {
 
         try TemplateGenerator(template: template)
             .generate(context: [:], interactive: false)
-            .writeFiles(path: destination, genesisVersion: "test")
+            .writeFiles(path: destination, genesisVersion: "test", track: true)
 
         // User edits one of the copy's files.
         try (destination + "copied/one.txt").write("USER EDIT")
@@ -766,7 +766,7 @@ public class WritingTests: XCTestCase {
 
         let result = try TemplateGenerator(template: template)
             .generate(context: [:], interactive: false)
-            .writeFiles(path: destination, genesisVersion: "test", onConflict: .keep)
+            .writeFiles(path: destination, genesisVersion: "test", onConflict: .keep, track: true)
 
         // User's edit survived; the template didn't clobber it.
         let oneContents: String = try (destination + "copied/one.txt").read()
@@ -801,13 +801,13 @@ public class WritingTests: XCTestCase {
         )
         try TemplateGenerator(template: template)
             .generate(context: [:], interactive: false)
-            .writeFiles(path: destination, genesisVersion: "test")
+            .writeFiles(path: destination, genesisVersion: "test", track: true)
 
         try (sourceDir + "a.txt").write("v2")
 
         let result = try TemplateGenerator(template: template)
             .generate(context: [:], interactive: false)
-            .writeFiles(path: destination, genesisVersion: "test")
+            .writeFiles(path: destination, genesisVersion: "test", track: true)
 
         XCTAssertEqual(result.modified.count, 1)
         let written: String = try (destination + "copied/a.txt").read()
@@ -838,14 +838,14 @@ public class WritingTests: XCTestCase {
         )
         try TemplateGenerator(template: template)
             .generate(context: [:], interactive: false)
-            .writeFiles(path: destination, genesisVersion: "test")
+            .writeFiles(path: destination, genesisVersion: "test", track: true)
 
         // Remove drop.txt from the source.
         try (sourceDir + "drop.txt").delete()
 
         let result = try TemplateGenerator(template: template)
             .generate(context: [:], interactive: false)
-            .writeFiles(path: destination, genesisVersion: "test")
+            .writeFiles(path: destination, genesisVersion: "test", track: true)
 
         XCTAssertFalse((destination + "copied/drop.txt").exists, "source-removed file should be pruned")
         XCTAssertTrue((destination + "copied/keep.txt").exists)
@@ -876,7 +876,7 @@ public class WritingTests: XCTestCase {
         )
         try TemplateGenerator(template: template)
             .generate(context: [:], interactive: false)
-            .writeFiles(path: destination, genesisVersion: "test")
+            .writeFiles(path: destination, genesisVersion: "test", track: true)
 
         // User edits, then source removes the file entirely.
         try (destination + "copied/x.txt").write("MY EDITS")
@@ -884,7 +884,7 @@ public class WritingTests: XCTestCase {
 
         let result = try TemplateGenerator(template: template)
             .generate(context: [:], interactive: false)
-            .writeFiles(path: destination, genesisVersion: "test", onConflict: .keep)
+            .writeFiles(path: destination, genesisVersion: "test", onConflict: .keep, track: true)
 
         XCTAssertTrue((destination + "copied/x.txt").exists, "user-edited orphan must be kept")
         XCTAssertTrue(result.removed.isEmpty)
@@ -921,7 +921,7 @@ public class WritingTests: XCTestCase {
         )
         let result = try TemplateGenerator(template: template)
             .generate(context: [:], interactive: false)
-            .writeFiles(path: destination, genesisVersion: "test", onConflict: .keep)
+            .writeFiles(path: destination, genesisVersion: "test", onConflict: .keep, track: true)
 
         let surviving: String = try (destination + "copied/shared.txt").read()
         XCTAssertEqual(surviving, "user pre-existing", "user file must not be overwritten on first-gen collision")
@@ -951,14 +951,14 @@ public class WritingTests: XCTestCase {
         )
         try TemplateGenerator(template: template)
             .generate(context: [:], interactive: false)
-            .writeFiles(path: destination, genesisVersion: "test")
+            .writeFiles(path: destination, genesisVersion: "test", track: true)
 
         try (destination + "data.txt").write("USER EDIT")
         try sourceFile.write("v2")
 
         let result = try TemplateGenerator(template: template)
             .generate(context: [:], interactive: false)
-            .writeFiles(path: destination, genesisVersion: "test", onConflict: .keep)
+            .writeFiles(path: destination, genesisVersion: "test", onConflict: .keep, track: true)
 
         let survived: String = try (destination + "data.txt").read()
         XCTAssertEqual(survived, "USER EDIT")
@@ -982,7 +982,7 @@ public class WritingTests: XCTestCase {
                 )
             )
             .generate(context: [:], interactive: false)
-            .writeFiles(path: destination, genesisVersion: "test", onConflict: onConflict)
+            .writeFiles(path: destination, genesisVersion: "test", onConflict: onConflict, track: true)
         }
 
         try generate("v1", onConflict: .error)
@@ -1022,13 +1022,13 @@ public class WritingTests: XCTestCase {
         )
         try TemplateGenerator(template: template)
             .generate(context: [:], interactive: false)
-            .writeFiles(path: destination, genesisVersion: "test", onConflict: .error)
+            .writeFiles(path: destination, genesisVersion: "test", onConflict: .error, track: true)
 
         try (destination + "data.txt").write("USER EDIT")
 
         let result = try TemplateGenerator(template: template)
             .generate(context: [:], interactive: false)
-            .writeFiles(path: destination, genesisVersion: "test", onConflict: .error)
+            .writeFiles(path: destination, genesisVersion: "test", onConflict: .error, track: true)
         XCTAssertEqual(try (destination + "data.txt").read(), "USER EDIT")
         XCTAssertEqual(result.files.first?.state, .unchanged)
     }
@@ -1057,7 +1057,7 @@ public class WritingTests: XCTestCase {
         )
         try TemplateGenerator(template: template)
             .generate(context: [:], interactive: false)
-            .writeFiles(path: destination, genesisVersion: "test")
+            .writeFiles(path: destination, genesisVersion: "test", track: true)
 
         XCTAssertTrue((destination + "copied/empty-subdir").exists, "empty source dir must be reproduced")
         XCTAssertTrue((destination + "copied/empty-subdir").isDirectory)
@@ -1084,7 +1084,7 @@ public class WritingTests: XCTestCase {
         let firstTemplate = GenesisTemplate(name: "ErrorMode", path: "", section: TemplateSection(files: firstFiles))
         try TemplateGenerator(template: firstTemplate)
             .generate(context: [:], interactive: false)
-            .writeFiles(path: destination, genesisVersion: "test")
+            .writeFiles(path: destination, genesisVersion: "test", track: true)
 
         try (destination + "A.swift").write("MY EDIT TO A")
         try (destination + "B.swift").write("MY EDIT TO B")
@@ -1104,7 +1104,7 @@ public class WritingTests: XCTestCase {
         XCTAssertFalse((destination + "C.swift").exists)
 
         do {
-            _ = try result.writeFiles(path: destination, genesisVersion: "test", onConflict: .error)
+            _ = try result.writeFiles(path: destination, genesisVersion: "test", onConflict: .error, track: true)
             XCTFail("expected ConflictsError")
         } catch let error as ConflictsError {
             XCTAssertEqual(error.conflicts.count, 2)
@@ -1142,7 +1142,7 @@ public class WritingTests: XCTestCase {
             template: GenesisTemplate(name: "Overwrite", path: "", section: TemplateSection(files: firstFiles))
         )
         .generate(context: [:], interactive: false)
-        .writeFiles(path: destination, genesisVersion: "test")
+        .writeFiles(path: destination, genesisVersion: "test", track: true)
 
         // User edits A; B will become a diverged orphan.
         try (destination + "A.swift").write("MY EDIT")
@@ -1154,7 +1154,7 @@ public class WritingTests: XCTestCase {
             template: GenesisTemplate(name: "Overwrite", path: "", section: TemplateSection(files: secondFiles))
         )
         .generate(context: [:], interactive: false)
-        .writeFiles(path: destination, genesisVersion: "test", onConflict: .overwrite)
+        .writeFiles(path: destination, genesisVersion: "test", onConflict: .overwrite, track: true)
 
         // A overwritten with template's new content; B deleted despite edits.
         let aAfter: String = try (destination + "A.swift").read()
@@ -1182,7 +1182,7 @@ public class WritingTests: XCTestCase {
             template: GenesisTemplate(name: "Keep", path: "", section: TemplateSection(files: firstFiles))
         )
         .generate(context: [:], interactive: false)
-        .writeFiles(path: destination, genesisVersion: "test")
+        .writeFiles(path: destination, genesisVersion: "test", track: true)
 
         try (destination + "A.swift").write("MY EDIT")
         try (destination + "B.swift").write("ORPHAN EDIT")
@@ -1192,7 +1192,7 @@ public class WritingTests: XCTestCase {
             template: GenesisTemplate(name: "Keep", path: "", section: TemplateSection(files: secondFiles))
         )
         .generate(context: [:], interactive: false)
-        .writeFiles(path: destination, genesisVersion: "test", onConflict: .keep)
+        .writeFiles(path: destination, genesisVersion: "test", onConflict: .keep, track: true)
 
         // Both files preserved as the user left them.
         let aAfter: String = try (destination + "A.swift").read()
@@ -1225,7 +1225,7 @@ public class WritingTests: XCTestCase {
             )
         )
         .generate(context: [:], interactive: false)
-        .writeFiles(path: destination, genesisVersion: "test")
+        .writeFiles(path: destination, genesisVersion: "test", track: true)
 
         // User edits.
         try (destination + "data.txt").write("USER EDIT")
@@ -1243,7 +1243,7 @@ public class WritingTests: XCTestCase {
         do {
             _ = try result
                 .generate(context: [:], interactive: false)
-                .writeFiles(path: destination, genesisVersion: "test", onConflict: .error)
+                .writeFiles(path: destination, genesisVersion: "test", onConflict: .error, track: true)
             XCTFail("expected ConflictsError")
         } catch let error as ConflictsError {
             XCTAssertEqual(error.conflicts.count, 1)
@@ -1275,7 +1275,7 @@ public class WritingTests: XCTestCase {
         do {
             _ = try TemplateGenerator(template: template)
                 .generate(context: [:], interactive: false)
-                .writeFiles(path: destination, genesisVersion: "test", onConflict: .error)
+                .writeFiles(path: destination, genesisVersion: "test", onConflict: .error, track: true)
             XCTFail("expected ConflictsError")
         } catch let error as ConflictsError {
             XCTAssertEqual(error.conflicts.count, 1)
@@ -1304,7 +1304,7 @@ public class WritingTests: XCTestCase {
             )
         )
         .generate(context: [:], interactive: false)
-        .writeFiles(path: destination, genesisVersion: "test")
+        .writeFiles(path: destination, genesisVersion: "test", track: true)
 
         try (destination + "B.swift").write("USER EDITED ORPHAN-TO-BE")
 
@@ -1317,7 +1317,7 @@ public class WritingTests: XCTestCase {
                 )
             )
             .generate(context: [:], interactive: false)
-            .writeFiles(path: destination, genesisVersion: "test", onConflict: .error)
+            .writeFiles(path: destination, genesisVersion: "test", onConflict: .error, track: true)
             XCTFail("expected ConflictsError")
         } catch let error as ConflictsError {
             XCTAssertEqual(error.conflicts.count, 1)
@@ -1344,12 +1344,12 @@ public class WritingTests: XCTestCase {
 
         try TemplateGenerator(template: template)
             .generate(context: [:], interactive: false)
-            .writeFiles(path: destination, genesisVersion: "test")
+            .writeFiles(path: destination, genesisVersion: "test", track: true)
 
         // Re-run with .error — no edits = no conflicts = no throw.
         let result = try TemplateGenerator(template: template)
             .generate(context: [:], interactive: false)
-            .writeFiles(path: destination, genesisVersion: "test", onConflict: .error)
+            .writeFiles(path: destination, genesisVersion: "test", onConflict: .error, track: true)
         XCTAssertEqual(result.unchanged.count, 1)
     }
 
@@ -1397,7 +1397,7 @@ public class WritingTests: XCTestCase {
         )
         try TemplateGenerator(template: template)
             .generate(context: [:], interactive: false)
-            .writeFiles(path: destination, genesisVersion: "test")
+            .writeFiles(path: destination, genesisVersion: "test", track: true)
 
         XCTAssertTrue((destination + "copied/one.txt").exists)
 
@@ -1407,7 +1407,7 @@ public class WritingTests: XCTestCase {
 
         let secondGen = try TemplateGenerator(template: template)
             .generate(context: [:], interactive: false)
-        XCTAssertThrowsError(try secondGen.writeFiles(path: destination, genesisVersion: "test"))
+        XCTAssertThrowsError(try secondGen.writeFiles(path: destination, genesisVersion: "test", track: true))
 
         // Destination tree must survive the failed regen.
         XCTAssertTrue((destination + "copied").exists, "destination must not be destroyed on copy failure")
