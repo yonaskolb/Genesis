@@ -121,6 +121,14 @@ public class GeneratorTests: XCTestCase {
         try expectGeneration(options: options, expectedContext: ["name": "default"], expectedAnswers: [], inputs: [])
     }
 
+    func testBooleanDefaultValueIsABool() throws {
+        let options = [Option(name: "demo", value: "false", type: .boolean)]
+        let files = [File(type: .contents("demo"), path: "demo", include: "demo")]
+        try expectGeneration(options: options, files: files, expectedFiles: [], expectedContext: ["demo": false])
+        // passed in as a string, e.g. from env or --options
+        try expectGeneration(options: [Option(name: "demo", type: .boolean)], files: files, context: ["demo": "false"], expectedFiles: [], expectedContext: ["demo": false])
+    }
+
     func testAskAllOffersDefaultValues() throws {
         let options = [
             Option(name: "name", value: "app", question: "Name?"),

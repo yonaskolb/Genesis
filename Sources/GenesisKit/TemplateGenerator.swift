@@ -56,6 +56,11 @@ public class TemplateGenerator {
                 if let value = context[option.name] as? String, option.options == nil {
                     context[option.name] = value.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
                 }
+            case .boolean:
+                // strings from defaults, env or --options become real Bools, as "false" is truthy in Stencil
+                if let value = context[option.name] as? String, let bool = Bool(input: value) {
+                    context[option.name] = bool
+                }
             default:
                 break
             }
