@@ -10,6 +10,7 @@ public class TemplateGenerator {
     let template: GenesisTemplate
     let environment: Environment
     var interactive = true
+    var askAll = false
     var answers: [Answer] = []
 
     public init(template: GenesisTemplate, environment: Environment? = nil) throws {
@@ -23,8 +24,11 @@ public class TemplateGenerator {
         }
     }
 
-    public func generate(context: Context, interactive: Bool) throws -> GenerationResult {
+    /// - Parameter askAll: when interactive, also ask options that have a `value`, offering it as the default answer.
+    ///   Otherwise a `value` is used without asking.
+    public func generate(context: Context, interactive: Bool, askAll: Bool = false) throws -> GenerationResult {
         self.interactive = interactive
+        self.askAll = askAll
         answers = []
         var context: Context = context
         let generatedFiles = try generateSection(template.section, templateDirectory: template.path.parent(), context: &context)
@@ -62,9 +66,10 @@ public class TemplateGenerator {
             return
         }
 
-        if let value = option.value {
+        let defaultValue = try option.value.map { try replaceString($0, context: context) }
+        if let defaultValue = defaultValue, !(interactive && askAll) {
             // found default option
-            context[option.name] = try replaceString(value, context: context)
+            context[option.name] = defaultValue
             return
         }
 
@@ -77,13 +82,24 @@ public class TemplateGenerator {
         }
 
         let question = try option.question.flatMap { try replaceString($0, context: context) } ?? option.name
+        // the prompt shows the default, which an empty answer accepts
+        let prompt = defaultValue.map { "\(question) [\($0)]" } ?? question
+        func readLine() -> String {
+            let input = Input.readLine(prompt: prompt)
+            return input.isEmpty ? defaultValue ?? input : input
+        }
 
         switch option.type {
-        case .choice: context[option.name] = Input.readOption(options: option.choices, prompt: question)
-        case .string: context[option.name] = Input.readLine(prompt: question)
-        case .boolean: context[option.name] = Input.readBool(prompt: question)
+        case .choice: context[option.name] = Input.readOption(options: option.choices, prompt: prompt, defaultValue: defaultValue)
+        case .string: context[option.name] = readLine()
+        case .boolean: context[option.name] = Input.readBool(prompt: prompt, defaultValue: defaultValue.flatMap(Bool.init(input:)))
         case .array:
             if let options = option.options {
+                if let defaultValue = defaultValue {
+                    // a default for an array of child options can't be offered as an answer
+                    context[option.name] = defaultValue
+                    return
+                }
                 var array: [Context] = []
                 func addItem() throws {
                     if Input.readBool(prompt: question) {
@@ -98,7 +114,7 @@ public class TemplateGenerator {
                 }
                 try addItem()
             } else {
-                context[option.name] = Input.readLine(prompt: question)
+                context[option.name] = readLine()
             }
         }
 

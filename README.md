@@ -94,6 +94,7 @@ Usage: genesis generate <templatePath> [options]
 Options:
   -d, --destination <value>    Path to the directory where output will be generated. Defaults to the current directory
   -h, --help                   Show help information for this command
+  -a, --ask-all                Also ask options that have a default value, offering it as the default answer. Without this, defaults are used without asking
   -n, --non-interactive        Do not prompt for required options
   -o, --options <value>        Provide option overrides, in the format --options "option1: value 1, option2: [value 2, value 3]". Escape literal commas as \,.
   -p, --option-path <value>    Path to a yaml or json file containing options
@@ -149,7 +150,7 @@ Only the first `:` separates a key from its value, so values like URLs can be pa
 Genesis will ask you for any missing options if they are required. You can turn off interactive input with `--non-interactive`.
 
 #### 5. Default value
-Each option can have a default `value` which be used as a fallback. 
+Each option can have a default `value` which be used as a fallback. Options with a `value` aren't asked interactively, so the common case only asks what has no default. Pass `--ask-all` to be asked every option, with its `value` shown as the default answer that pressing return accepts.
 
 #### Missing value
 If an option is required and still hasn't received a value from anywhere, generation will fail.

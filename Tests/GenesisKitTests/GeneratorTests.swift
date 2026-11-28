@@ -14,6 +14,7 @@ public class GeneratorTests: XCTestCase {
         expectedContext: Context? = nil,
         expectedAnswers: [Answer]? = nil,
         inputs: [String]? = nil,
+        askAll: Bool = false,
         file: StaticString = #file,
         line: UInt = #line
     ) throws {
@@ -26,7 +27,7 @@ public class GeneratorTests: XCTestCase {
         }
         let template = GenesisTemplate(name: "test", path: "", section: TemplateSection(files: files, options: options))
         let generator = try TemplateGenerator(template: template)
-        let generationResult = try generator.generate(context: context, interactive: inputs != nil)
+        let generationResult = try generator.generate(context: context, interactive: inputs != nil, askAll: askAll)
         if let expectedFiles = expectedFiles {
             let generatedFiles = generationResult.files.sorted { $0.path < $1.path }
             let expectedFiles = expectedFiles.sorted { $0.path < $1.path }
@@ -112,6 +113,39 @@ public class GeneratorTests: XCTestCase {
             expectedContext: ["include_tests": false],
             expectedAnswers: [Answer(question: "Tests?", answer: Optional(false) as Any)],
             inputs: ["n"]
+        )
+    }
+
+    func testDefaultValuesAreNotAskedByDefault() throws {
+        let options = [Option(name: "name", value: "default", question: "Name?")]
+        try expectGeneration(options: options, expectedContext: ["name": "default"], expectedAnswers: [], inputs: [])
+    }
+
+    func testAskAllOffersDefaultValues() throws {
+        let options = [
+            Option(name: "name", value: "app", question: "Name?"),
+            Option(name: "cli", value: "{{ name }}-cli", question: "CLI?"),
+            Option(name: "demo", value: "true", type: .boolean, question: "Demo?"),
+            Option(name: "platform", value: "macOS", type: .choice, question: "Platform?", choices: ["iOS", "macOS"]),
+        ]
+        // empty answers accept the defaults, which can depend on earlier answers
+        try expectGeneration(
+            options: options,
+            expectedContext: ["name": "app", "cli": "app-cli", "demo": true, "platform": "macOS"],
+            inputs: ["", "", "", ""],
+            askAll: true
+        )
+        try expectGeneration(
+            options: options,
+            expectedContext: ["name": "convo", "cli": "cnv", "demo": false, "platform": "iOS"],
+            expectedAnswers: [
+                Answer(question: "Name?", answer: Optional("convo") as Any),
+                Answer(question: "CLI?", answer: Optional("cnv") as Any),
+                Answer(question: "Demo?", answer: Optional(false) as Any),
+                Answer(question: "Platform?", answer: Optional("iOS") as Any),
+            ],
+            inputs: ["convo", "cnv", "n", "1"],
+            askAll: true
         )
     }
 

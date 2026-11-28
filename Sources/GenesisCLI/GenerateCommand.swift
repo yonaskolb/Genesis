@@ -21,6 +21,8 @@ class GenerateCommand: Command {
 
     let nonInteractive = Flag("-n", "--non-interactive", description: "Do not prompt for required options")
 
+    let askAll = Flag("-a", "--ask-all", description: "Also ask options that have a default value, offering it as the default answer. Without this, defaults are used without asking")
+
     let onConflict = Key<String>("--on-conflict", description: "How to resolve files where both the template and local edits changed the same lines: merge (write conflict markers and a report to .genesis/conflicts), prompt, overwrite, keep, or error. Defaults to merge. Non-overlapping changes are always merged, except with overwrite.")
 
     let resolver = Key<String>("--resolver", description: "Command to run when conflicts remain after generating, e.g. \"claude -p\". It runs in the destination with resolution instructions on stdin and the report path in $GENESIS_CONFLICT_REPORT.")
@@ -80,7 +82,7 @@ class GenerateCommand: Command {
         let generator = try TemplateGenerator(template: template)
         let result: GenerationResult
         do {
-            result = try generator.generate(context: context, interactive: !nonInteractive.value)
+            result = try generator.generate(context: context, interactive: !nonInteractive.value, askAll: askAll.value)
         } catch let error as TemplateSyntaxError {
             stream.error <<< "Stencil template syntax error: \(error.description)"
             exit(1)
