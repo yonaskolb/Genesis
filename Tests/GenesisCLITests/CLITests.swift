@@ -179,4 +179,79 @@ public class CLITests: XCTestCase {
         try (destination + "out.txt").write("local")
         XCTAssertEqual(cli.run(arguments: args + ["--template-only"]), 0)
     }
+
+    func testTestCommandRunsEveryVariantAndReportsFailures() throws {
+        let workDir = Path.temporary + "genesis-test-command-\(UUID().uuidString)"
+        try workDir.mkpath()
+        defer { try? workDir.delete() }
+
+        let templatePath = workDir + "template.yml"
+        try templatePath.write("""
+        name: TestTemplate
+        post_gen: echo post > post.txt
+        verify: grep -q good out.txt
+        options:
+          - name: word
+            required: true
+          - name: extra
+            type: boolean
+            value: "true"
+        files:
+          - path: out.txt
+            contents: "{{ word }}"
+          - path: extra.txt
+            contents: extra
+            include: extra
+        variants:
+          full:
+            description: Everything on
+            options:
+              word: good
+          minimal:
+            options:
+              word: good
+              extra: false
+          broken:
+            options:
+              word: bad
+        """)
+        let destination = workDir + "out"
+        // A fresh CLI per run: SwiftCLI keeps parsed values on the command.
+        func run(_ arguments: [String]) -> Int32 { GenesisCLI().run(arguments: arguments) }
+        let args = ["test", templatePath.string, "--destination", destination.string]
+
+        // One failing variant fails the run, but every variant still runs.
+        XCTAssertEqual(run(args), 1)
+        XCTAssertEqual(try (destination + "full/out.txt").read(), "good")
+        XCTAssertTrue((destination + "full/extra.txt").exists)
+        XCTAssertEqual(try (destination + "full/post.txt").read(), "post\n")
+        XCTAssertFalse((destination + "minimal/extra.txt").exists)
+        XCTAssertEqual(try (destination + "broken/out.txt").read(), "bad")
+
+        XCTAssertEqual(run(args + ["--variant", "full", "--variant", "minimal"]), 0)
+        XCTAssertEqual(run(args + ["--variant", "broken", "--no-verify"]), 0)
+        XCTAssertEqual(run(args + ["--variant", "missing"]), 1)
+
+        // Each variant directory starts fresh.
+        try (destination + "full/stale.txt").write("stale")
+        XCTAssertEqual(run(args + ["--variant", "full"]), 0)
+        XCTAssertFalse((destination + "full/stale.txt").exists)
+
+        // Without --destination the output goes to a temporary directory.
+        XCTAssertEqual(run(["test", templatePath.string, "--variant", "full"]), 0)
+    }
+
+    func testTestCommandFailsWithoutVariants() throws {
+        let workDir = Path.temporary + "genesis-test-command-\(UUID().uuidString)"
+        try workDir.mkpath()
+        defer { try? workDir.delete() }
+
+        let templatePath = workDir + "template.yml"
+        try templatePath.write("""
+        files:
+          - path: out.txt
+            contents: hello
+        """)
+        XCTAssertEqual(GenesisCLI().run(arguments: ["test", templatePath.string]), 1)
+    }
 }

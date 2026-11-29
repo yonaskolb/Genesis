@@ -116,6 +116,19 @@ genesis diff template.yml -d MyApp -p options.yml --template-only  # only what t
 
 It exits with 1 when something would change, so `genesis diff -n --stat` can check in CI that a project is up to date with its template.
 
+### Testing a template
+
+A template can declare `variants`: named sets of options, each one a test generation of the template. `genesis test` generates every variant non-interactively, runs the template's `post_gen` and `verify` commands in each, and prints a pass or fail summary:
+
+```sh
+genesis test template.yml                          # every variant, in a temporary directory
+genesis test template.yml --variant minimal        # only some variants (repeatable)
+genesis test template.yml -d generated             # keep the output in generated/<variant>
+genesis test template.yml --no-verify              # generate and run post_gen only
+```
+
+Every variant runs even if an earlier one fails, and the command exits with 1 if any failed. With `--destination`, each `<destination>/<variant>` directory is deleted before it's generated.
+
 ## Providing options
 Options will be passed to the template in the following order, merging along the way, with duplicate options overriding the previous ones.
 
@@ -194,6 +207,26 @@ Options are structured input for the `Stencil` templates. They serve as document
 - **copy**: A path to copy. This can be a file or a directory
 - **context**: An optional context property path that will be passed to the template. If this resolves to an array, a file for each element will be created, using tags in `path` to differentiate them.
 - **include**: Whether the file should be written. This is a Stencil if tag without the braces. For example instead of `{% if type == 'framework' %}` you would write `type == 'framework'`
+
+#### Hooks and variants
+
+- **pre_gen**: A shell command run in the destination before files are written
+- **post_gen**: A shell command run in the destination after files are written, e.g. `xcodegen generate`
+- **verify**: A shell command that checks the generated output, e.g. `swift build`. It runs after `post_gen` with `genesis generate --verify` and in `genesis test`
+- **variants**: A dictionary of named variants for `genesis test`. Each has an optional `description` and an `options` dictionary, given to the template just like an options file. YAML anchors work for sharing values between variants
+
+```yaml
+variants:
+  full:
+    description: Every optional feature on
+    options:
+      name: Example
+      include_tests: true
+  minimal:
+    options:
+      name: Example
+      include_tests: false
+```
 
 ## Regenerating
 

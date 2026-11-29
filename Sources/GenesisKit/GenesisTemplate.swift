@@ -5,11 +5,15 @@ public struct GenesisTemplate: Equatable {
     public var name: String
     public var section: TemplateSection
     public var path: Path
+    /// Named option sets from the manifest's `variants:` dictionary, in
+    /// declaration order. Each is one test generation run by `genesis test`.
+    public var variants: [Variant]
 
-    public init(name: String, path: Path, section: TemplateSection) {
+    public init(name: String, path: Path, section: TemplateSection, variants: [Variant] = []) {
         self.name = name
         self.path = path
         self.section = section
+        self.variants = variants
     }
 
     public init(path: Path) throws {
@@ -21,7 +25,8 @@ public struct GenesisTemplate: Equatable {
         let decoder = YAMLDecoder()
         let section: TemplateSection = try decoder.decode(from: string)
         let name = section.name?.nonEmpty ?? GenesisTemplate.defaultName(for: path)
-        self.init(name: name, path: path, section: section)
+        let variants = try Variant.variants(fromManifest: string)
+        self.init(name: name, path: path, section: section, variants: variants)
     }
 
     /// Derives a stable name for a template when no explicit `name:` is set in

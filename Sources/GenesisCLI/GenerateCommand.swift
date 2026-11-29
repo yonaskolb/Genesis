@@ -114,13 +114,6 @@ class GenerateCommand: Command {
         }
     }
 
-    /// Runs a template-declared hook (`pre_gen` / `post_gen` / `verify`).
-    ///
-    /// The command is executed via `/bin/bash -c` in the destination directory
-    /// with the user's full shell privileges. Hook strings come from the
-    /// template manifest, not user input — so anyone running `genesis generate`
-    /// against a template is trusting that template's author. Don't run a
-    /// template from an untrusted source without reading its hooks.
     /// Runs the `--resolver` command if there is one, then reports what's
     /// still unresolved. Exits non-zero while conflict markers remain, so
     /// post-gen and verify hooks don't run against a half-merged tree.
@@ -155,6 +148,7 @@ class GenerateCommand: Command {
         }
     }
 
+    /// Runs a hook via `HookRunner`, exiting with its status if it fails.
     private func runHook(
         label: String,
         command: String,
@@ -162,29 +156,11 @@ class GenerateCommand: Command {
         input: String? = nil,
         environment: [String: String] = [:]
     ) throws {
-        stream.out <<< "\nRunning \(label): \(command)"
-        let process = Process()
-        process.launchPath = "/bin/bash"
-        process.arguments = ["-c", command]
-        process.currentDirectoryPath = directory.string
-        if !environment.isEmpty {
-            process.environment = ProcessInfo.processInfo.environment.merging(environment) { $1 }
-        }
-        var inputPipe: Pipe?
-        if input != nil {
-            let pipe = Pipe()
-            process.standardInput = pipe
-            inputPipe = pipe
-        }
-        try process.run()
-        if let input = input, let pipe = inputPipe {
-            pipe.fileHandleForWriting.write(Data(input.utf8))
-            pipe.fileHandleForWriting.closeFile()
-        }
-        process.waitUntilExit()
-        if process.terminationStatus != 0 {
-            stream.error <<< "\(label) failed with exit code \(process.terminationStatus)"
-            exit(process.terminationStatus)
+        do {
+            try HookRunner(stream: stream).run(label: label, command: command, in: directory, input: input, environment: environment)
+        } catch let error as HookError {
+            stream.error <<< error.description
+            exit(error.status)
         }
     }
 }

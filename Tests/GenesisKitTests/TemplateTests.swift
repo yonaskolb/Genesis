@@ -62,4 +62,56 @@ public class TemplateTests: XCTestCase {
         let template = try GenesisTemplate(path: "/tmp/ParentDir/template.yml", string: yaml)
         XCTAssertEqual(template.name, "Explicit")
     }
+
+    func testVariantsParseInDeclarationOrder() throws {
+        let yaml = """
+        options:
+          - name: name
+        base: &base
+          name: Example
+        variants:
+          zeta:
+            description: Last alphabetically, first declared
+            options:
+              <<: *base
+              enabled: true
+              count: 2
+              items: [a, b]
+          alpha:
+            options:
+              <<: *base
+              enabled: false
+          empty: {}
+        """
+        let template = try GenesisTemplate(path: "Test/template.yml", string: yaml)
+
+        XCTAssertEqual(template.variants.map { $0.name }, ["zeta", "alpha", "empty"])
+        XCTAssertEqual(template.variants[0], Variant(
+            name: "zeta",
+            description: "Last alphabetically, first declared",
+            options: ["name": "Example", "enabled": true, "count": 2, "items": ["a", "b"]]
+        ))
+        XCTAssertEqual(template.variants[1], Variant(name: "alpha", options: ["name": "Example", "enabled": false]))
+        XCTAssertEqual(template.variants[2], Variant(name: "empty"))
+    }
+
+    func testTemplateWithoutVariants() throws {
+        let template = try GenesisTemplate(path: "Test/template.yml", string: "files: []")
+        XCTAssertEqual(template.variants, [])
+    }
+
+    func testVariantOptionsMustBeNested() {
+        let yaml = """
+        variants:
+          full:
+            name: Example
+        """
+        XCTAssertThrowsError(try GenesisTemplate(path: "Test/template.yml", string: yaml)) { error in
+            XCTAssertEqual((error as? VariantError)?.message, "Variant `full` has unknown key `name`. Put option values under `options`")
+        }
+    }
+
+    func testVariantsMustBeADictionary() {
+        XCTAssertThrowsError(try GenesisTemplate(path: "Test/template.yml", string: "variants: [full]"))
+    }
 }

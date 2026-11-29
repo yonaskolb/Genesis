@@ -13,6 +13,7 @@ public class GenesisCLI {
         cli = CLI(name: "genesis", version: GenesisCLI.version, description: "genesis templater", commands: [
             generateCommand,
             DiffCommand(stream: stream),
+            TestCommand(stream: stream),
         ])
 //        cli.router = SingleCommandRouter(command: generateCommand)
     }
